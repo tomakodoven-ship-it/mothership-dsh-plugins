@@ -1,5 +1,7 @@
 # Mothership DSH 插件
 
+本仓库收录为 [Mothership](https://github.com/yyquiet/mothership) 开发的 DeepSeek Harness（DSH）工作台插件。
+
 每个一级插件目录维护一个独立的 DSH bundle。安装、使用、开发和测试说明请查看对应插件的 README。
 
 ## 插件索引
