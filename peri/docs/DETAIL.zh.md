@@ -1,6 +1,10 @@
-# Peri for DSH 0.5.0
+# Peri for DSH 0.5.4
 
-正式分发版，整合已通过用户测试的 goal-fix.7 修复：Goal 输入展示、只读 Agent 一次性委派授权、原生后台任务，以及 Ultracode 固定阶段授权与完整正文交接。
+0.5.4 将 Landlock 部分生效的警告仅写入 Host 日志。
+
+0.5.3 支持在下载中断后自动重试并续传，保留 0.5.2 的 5 分钟下载时限。
+
+0.5.1 增加 Linux 上的 Landlock 兼容处理，保留 0.5.0 的命令、审批与会话恢复行为。
 
 兼容范围：DSH `0.2.2-rc.5`、Peri `5.6.5`、Node.js `>=22.13.0`。本包未发布到 npm；请通过下述本地压缩包方式分发安装。
 
@@ -10,13 +14,35 @@
 
 适配 DSH `0.2.2-rc.5` 和 Peri `5.6.5`。
 
-1. 把 `mothership-dsh-peri-0.5.0.tgz` 放到 DSH Host 能读取的位置。Mothership 工作台可放到 `/data/workspace/`。
+1. 把 `mothership-dsh-peri-0.5.4.tgz` 放到 DSH Host 能读取的位置。Mothership 工作台可放到 `/data/workspace/`。
 2. 在 DSH 的 **插件 → 已安装 → 添加插件** 中输入压缩包绝对路径，安装并启用。
 3. 新建会话，在模式选择器中选择 **Peri**，使用 DSH 中已经配置的模型发送消息。
 
-插件在 Host 启用时检查 Peri。如果找到 `5.6.5` 就直接复用，否则从国内镜像下载固定发布包，校验内置的 SHA-256 后缓存。首条消息会等待安装完成。自动安装支持 Linux 和 macOS 的 ARM64、x86_64，需要 Host 能访问镜像并有 `/usr/bin/tar`。
+插件在 Host 启用时检查 Peri。如果找到 `5.6.5` 就直接复用，否则从配置的镜像下载固定发布包，校验内置的 SHA-256 后缓存。首条消息会等待安装完成。自动安装支持 Linux 和 macOS 的 ARM64、x86_64，需要 Host 能访问镜像并有 `/usr/bin/tar`。
 
 Peri 使用当前会话的工作区，运行时和会话绑定保存在 DSH 主目录下的 `mothership/peri-bridge/`。Mothership 中默认为 `/data/home/mothership/peri-bridge/`。如果系统 PATH 有可安全写入的常规目录，插件会创建 `peri` 链接。已有其他版本继续保留，DSH Host 优先调用验证过的版本。
+
+### 发布包下载与重试
+
+首次请求和最多 3 次重试共用 5 分钟。网络连接中断、响应提前结束或镜像返回 HTTP 408、429、500、502、503、504 时，插件依次等待 0.5、1、2 秒再试。会话取消时，Host 已经开始的共享下载可以继续。
+
+插件根据临时文件中已经写入的字节数请求续传。镜像返回完整文件时从头覆盖，续传范围不匹配时丢弃该响应并在剩余次数内重新请求。插件只在同一次安装中保留断点。最终失败后会清理临时文件，下次安装从头下载。
+
+本地写入失败、超过 128 MiB 或整包 SHA-256 校验失败时立即停止。成功安装后复用缓存，无需重新下载。
+
+## 文件沙箱
+
+Peri 启动 ACP 进程时使用 DSH 返回的沙箱命令。DSH 本地沙箱在 Linux 上先探测 `bwrap`，不可用时再探测 Landlock。Docker 使用宿主机的内核，安装了 `bwrap` 也需要容器允许实际运行它。
+
+| DSH 结果 | 插件行为 |
+| --- | --- |
+| `full` | 正常启动。Linux 上通常由可用的 `bwrap` 或启用了 Landlock ABI 5 及以上的内核提供。 |
+| `partial` | 默认仅在 Linux 6.7 及以上接受 DSH 0.2.2-rc.5 的本地 `landlock-run` 命令，核对授权目录和完整参数。每次启动执行器时仅在 Host 日志中记录警告。 |
+| `SANDBOX_UNAVAILABLE`、未知结果或不匹配的部分限制 | 拒绝启动。检查 DSH Host 的沙箱后端、内核和容器权限。 |
+
+上游 Linux 6.8 对应 Landlock ABI 4，缺少 ABI 5（上游 Linux 6.10）引入的设备 `ioctl` 限制。DSH 的 `partial` 结果不包含具体 ABI。插件以 6.7 作为兼容下限，无法仅凭版本号确认定制内核具备哪些限制。需要完整限制时，在 DSH Host 设置 `DSH_PERI_REQUIRE_FULL_SANDBOX=1` 并重启 Host。这个设置会拒绝所有 `partial`，包括 Ubuntu 6.8 内核上的 Landlock ABI 4。
+
+只读模式下插件不会申请工作区写权限。DSH 的 Landlock 配置仍允许写入 `/tmp`，请把需要只读保护的工作区放在该目录之外。更改会话为完整访问也不会取消 Peri 的沙箱。
 
 ## 热更新
 
@@ -67,7 +93,7 @@ DSH 本身需要已有可用模型。已确认空闲的 Peri 会话在重启后�
 
 DSH 会显示模型请求的鉴权、权限、限流或连接错误，以及 Peri 的重试状态。Peri 确认本轮已经结束且插件尚未派发任何工具时，可在当前会话继续输入。结果未知的执行仍保留为只读。
 
-模型桥接支持文本、PNG/JPEG/WebP/GIF 图片和函数工具。图片通过 DSH 附件服务读写，只传内联数据，不读取模型提供的远程 URL 或本地路径。并行工具响应完整校验整批后，在同一响应中交付全部调用；不跨模型轮次缓冲或静默丢弃调用。Peri 进程由 DSH 原生文件沙盒约束，工作区内修改模式允许写会话目录和私有 Peri HOME，只读模式只给 Peri HOME 写权限。Peri 会拒绝会自动加载 `.mcp.json` 的工作目录。
+模型桥接支持文本、PNG/JPEG/WebP/GIF 图片和函数工具。图片通过 DSH 附件服务读写，只传内联数据，不读取模型提供的远程 URL 或本地路径。并行工具响应完整校验整批后，在同一响应中交付全部调用；不跨模型轮次缓冲或静默丢弃调用。工作区内修改模式会申请写入会话目录和私有 Peri HOME，具体限制见[文件沙箱](#文件沙箱)。Peri 会拒绝会自动加载 `.mcp.json` 的工作目录。
 
 已启用 Peri tokenStats，将上报的输入、输出和缓存用量写入原生 DSH assistant/message usage 与流；缓存计数与未缓存输入分开，按模型 requestId 去重。供应商不提供的指标不编造，缺少 requestId 的报告暂不计账。
 
@@ -84,6 +110,7 @@ DSH 会显示模型请求的鉴权、权限、限流或连接错误，以及 Per
 | `DSH_PERI_STATE_DIR` | 工作区外的私有持久目录，用于缓存、Peri HOME 和绑定库 |
 | `DSH_PERI_WORKSPACE_ROOT` | 限制工作区的绝对根目录 |
 | `DSH_PERI_CA_FILE` | Peri 可用的 CA PEM 绝对路径 |
+| `DSH_PERI_REQUIRE_FULL_SANDBOX` | 设为 `1` 时只接受 `full`，默认未设置 |
 | `DSH_PERI_ROUTES` | 显式接管模型路由的兼容选项。JSON 数组支持最多四组 `provider`、`model`、`baseUrl` 和可选的 `tokenEnv`、`maxTokens`。填入的模型对需与 DSH 选择匹配，`baseUrl` 是 `/chat/completions` 之前的地址，远程地址需使用 HTTPS |
 
 ## 开发

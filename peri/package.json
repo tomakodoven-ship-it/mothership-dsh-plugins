@@ -1,6 +1,6 @@
 {
   "name": "@mothership/dsh-peri",
-  "version": "0.5.0",
+  "version": "0.5.4",
   "description": "Run Peri in native DeepSeek Harness sessions",
   "type": "module",
   "engines": {
