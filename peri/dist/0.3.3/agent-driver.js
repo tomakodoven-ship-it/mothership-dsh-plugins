@@ -14,6 +14,7 @@ import { DelegationPermits } from './delegation-permits.js'
 import { WorkflowPermits } from './workflow-permits.js'
 import { approvalResult, formAnswer, formQuestions } from './interactions.js'
 import { PERI_VERSION, periExecutable } from './installer.js'
+import { confinePeri } from './sandbox.js'
 import { Ledger } from './ledger.js'
 import { hostIdentity, processAlive, processStart } from './process-identity.js'
 import { startModelRelay } from './model-relay.js'
@@ -281,8 +282,8 @@ export function apply(ctx) {
         .catch(() => { throw new Error('无法确认 Peri 版本。请检查本地安装或可信启动器。') })
       if (version.stdout.trim() !== 'peri ' + PERI_VERSION) throw new Error('此插件要求 Peri ' + PERI_VERSION + '。')
       const argv = [program, 'acp', '--cwd', cwd, '--settings-stdin']
-      const confined = await ctx.sandbox.confine(argv, filePolicy(session, cwd, periHome), signal)
-      if (confined.enforcement !== 'full') throw new Error('DSH 未提供完整的 Peri 文件执行边界。')
+      const confined = await confinePeri(ctx.sandbox, argv, filePolicy(session, cwd, periHome), signal)
+      if (confined.warning) ctx.logger.warn(confined.warning)
       const [executable, ...args] = confined.argv
       signal.throwIfAborted()
       state.client = new Acp(executable, args, { cwd, env },
@@ -357,7 +358,7 @@ export function apply(ctx) {
         if (!state.closing) queueMicrotask(() => void close(state).catch(() => {}))
       }
       const handshake = await state.client.call('initialize', {
-        protocolVersion: 1, clientInfo: { name: 'dsh-peri', version: '0.5.0' },
+        protocolVersion: 1, clientInfo: { name: 'dsh-peri', version: '0.5.4' },
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, elicitation: { form: {} },
           _meta: { 'peri.agentEvent': true, 'peri.agentEventDone': true, 'peri.systemReminder': true,
             'peri.tokenStats': true, 'peri.userInputQueue': true, 'peri.userInputQueue.toolBoundary': true } },

@@ -1,11 +1,10 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { constants, createReadStream, createWriteStream } from 'node:fs'
+import { constants, createReadStream } from 'node:fs'
 import { access, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { delimiter, dirname, isAbsolute, join, relative, sep } from 'node:path'
-import { Transform } from 'node:stream'
-import { pipeline } from 'node:stream/promises'
 import { promisify } from 'node:util'
+import { downloadArchive } from './download.js'
 
 export const PERI_VERSION = '5.6.5'
 export const DEFAULT_DOWNLOAD_BASE = 'https://github-proxy-5ad00a.netlify.app/konghayao/peri/releases/download'
@@ -20,7 +19,6 @@ const assets = {
 }
 const pending = new Map()
 const execute = promisify(execFile)
-const maxArchiveBytes = 128 * 1024 * 1024
 
 /** Resolve, verify and expose Peri on the DSH Host PATH. */
 export async function periExecutable(config) {
@@ -35,8 +33,7 @@ export async function periExecutable(config) {
   const asset = assets[process.platform + '-' + process.arch]
   if (!asset) throw new Error('当前平台不支持自动安装 Peri。请配置 DSH_PERI_EXECUTABLE。')
   const url = config.downloadBase + '/' + releaseTag + '/' + asset.name
-  const executable = await installPeriRelease(join(managedRoot, releaseTag), asset, () =>
-    fetch(url, { signal: AbortSignal.timeout(120_000) }))
+  const executable = await installPeriRelease(join(managedRoot, releaseTag), asset, options => fetch(url, options))
   await verifyVersion(executable)
   await exposePeriOnPath(executable, process.env, config.workspaceRoot)
   return executable
@@ -173,7 +170,8 @@ async function install(runtimeDir, directory, asset, download) {
   const archive = join(stage, 'release.tar.gz')
   const unpacked = join(stage, 'unpacked')
   try {
-    const digest = await downloadArchive(download, archive)
+    await downloadArchive(download, archive)
+    const digest = await hashFile(archive)
     if (digest !== asset.digest) throw new Error('Peri 发布包 SHA-256 校验失败。')
     await mkdir(unpacked, { mode: 0o700 })
     try {
@@ -194,36 +192,6 @@ async function install(runtimeDir, directory, asset, download) {
   } finally {
     await rm(stage, { force: true, recursive: true })
   }
-}
-
-async function downloadArchive(download, path) {
-  let response
-  try {
-    response = await download()
-  } catch {
-    throw new Error('无法连接 Peri 下载镜像。请检查 DSH Host 网络或配置 DSH_PERI_DOWNLOAD_BASE_URL。')
-  }
-  if (!response.ok || !response.body) {
-    await response.body?.cancel()
-    throw new Error('Peri 下载镜像返回 HTTP ' + response.status + '。请检查 DSH_PERI_DOWNLOAD_BASE_URL。')
-  }
-  const hash = createHash('sha256')
-  let size = 0
-  const measure = new Transform({
-    transform(chunk, _encoding, complete) {
-      size += chunk.length
-      if (size > maxArchiveBytes) return complete(new Error('Peri 发布包超过大小限制。'))
-      hash.update(chunk)
-      complete(null, chunk)
-    },
-  })
-  try {
-    await pipeline(response.body, measure, createWriteStream(path, { flags: 'wx', mode: 0o600 }))
-  } catch (error) {
-    if (size > maxArchiveBytes) throw error
-    throw new Error('Peri 发布包下载未完成。请检查镜像连接和 DSH Host 状态目录。')
-  }
-  return hash.digest('hex')
 }
 
 async function hashFile(path) {

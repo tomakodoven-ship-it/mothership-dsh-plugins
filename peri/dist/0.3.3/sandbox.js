@@ -1,0 +1,51 @@
+import { release } from 'node:os'
+import { basename, isAbsolute } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
+
+// DSH rc.5 exposes neither backend identity nor ABI in ConfinedArgv. Only accept
+// its exact Linux Landlock profile, including the original command and grants.
+function matchesLandlock(wrapped, argv, policy) {
+  const launcher = wrapped?.[0]
+  if (typeof launcher !== 'string' || !isAbsolute(launcher) || basename(launcher) !== 'landlock-run') return false
+  const roots = [policy.workspaceRoot, ...policy.additionalWritableRoots]
+  return isDeepStrictEqual(wrapped, [
+    launcher, '--ro', '/', '--rw', '/dev/null', '--rw', '/tmp',
+    ...roots.flatMap(root => ['--rw', root]), '--', ...argv,
+  ])
+}
+
+function hostSettings() {
+  return {
+    platform: process.platform, release: release(),
+    requireFull: process.env.DSH_PERI_REQUIRE_FULL_SANDBOX === '1',
+  }
+}
+
+/** Keep the DSH command intact. Never fall back to launching an unconfined Peri. */
+export async function confinePeri(sandbox, argv, policy, signal, host = hostSettings()) {
+  const platform = host.platform + ' ' + host.release
+  let result
+  try {
+    result = await sandbox.confine(argv, policy, signal)
+  } catch (error) {
+    if (error?.code !== 'SANDBOX_UNAVAILABLE') throw error
+    throw new Error('DSH 文件沙箱不可用（SANDBOX_UNAVAILABLE，' + platform + '）。请检查宿主的沙箱配置。', { cause: error })
+  }
+  const enforcement = result?.enforcement
+  if (enforcement === 'full') return { argv: result.argv }
+  const detail = '（enforcement=' + (enforcement ?? 'unknown') + '，' + platform + '）'
+  if (enforcement !== 'partial') throw new Error('无法确认 DSH 文件沙箱状态' + detail + '，已停止启动 Peri。')
+  if (host.requireFull) throw new Error('Peri 已配置为仅接受 full 文件沙箱' + detail + '。')
+
+  // 6.7 is the upstream ABI 4 baseline. The release is a compatibility
+  // floor, not an ABI probe. DSH must have successfully probed Landlock.
+  const version = /^(\d+)\.(\d+)(?:\.|-|$)/.exec(host.release)
+  const supported = version && (+version[1] > 6 || (+version[1] === 6 && +version[2] >= 7))
+  if (host.platform !== 'linux' || !supported || !matchesLandlock(result.argv, argv, policy)) {
+    throw new Error('DSH 文件沙箱仅部分生效' + detail + '。Peri 仅在 Linux 6.7 及以上兼容 DSH 的 Landlock 部分限制，其他环境需要 full。')
+  }
+  return {
+    argv: result.argv,
+    warning: 'Peri 使用部分生效的 Landlock 文件沙箱' + detail + '。设备 ioctl 等操作可能不受限制。',
+  }
+}
