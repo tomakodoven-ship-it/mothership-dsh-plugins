@@ -1,14 +1,13 @@
 import { createElement as h, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import {
   Button,
-  IconChevronRightOutlineRegular,
   IconChevronDownOutlineRegular,
-  IconCheckOutlineMedium,
   IconClockOutlineRegular,
   IconCloseOutlineRegular,
   IconWarningOutlineRegular,
   Toast,
   IconLinkOutlineRegular,
+  Menu,
   Modal,
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import { ONBOARDING_AGENTS, ONBOARDING_CATALOG_IDS, isOnboardingAgent } from '../../onboarding/contract.ts'
@@ -20,7 +19,7 @@ import type { AcpPanelController } from '../data/controller.ts'
 import { draftFromCatalogEntry } from '../data/logic.ts'
 
 import { selectedAgentProvider } from './composer-provider.ts'
-import { AgentMark, Authorization, Progress, vendors } from './connection-ui.ts'
+import { AgentMark, Authorization, Progress } from './connection-ui.ts'
 import css from './MothershipOnboarding.module.css'
 
 class ConnectionError extends Error {}
@@ -30,8 +29,6 @@ const activePhases = new Set(['installing', 'starting-login', 'authorize', 'veri
 
 const copy = {
   zh: {
-    intro: '选择要在本会话使用的 Agent，缺少的组件会自动安装。',
-    introHistory: '选择其他 Agent 后，可以新建空白会话，或交接当前对话。',
     signIn: '待登录',
     signedIn: '已登录',
     checkLogin: '检查中',
@@ -79,8 +76,6 @@ const copy = {
     cancelled: '已取消连接。',
   },
   en: {
-    intro: 'Choose an agent for this chat. Missing components install automatically.',
-    introHistory: 'Choose another agent to start a new conversation or hand off this one.',
     signIn: 'Sign in',
     signedIn: 'Signed in',
     checkLogin: 'Checking',
@@ -217,6 +212,7 @@ function AgentConnection({
   }
 
   const picking = open && !setup
+  const showingSetup = open && !!setup
   useEffect(() => {
     if (!picking) return
     let active = true
@@ -443,41 +439,28 @@ function AgentConnection({
   // A removed action can leave keyboard focus on the page behind the modal.
   useEffect(() => {
     const node = content.current
-    if (!open || !node) return
+    if (!showingSetup || !node) return
     const focused = node.ownerDocument.activeElement
     if (focused !== node && focused !== node.ownerDocument.body) return
     const control = node.querySelector<HTMLElement>('[data-modal-autofocus]') ?? node
     control.focus({ preventScroll: true })
-  }, [open, setup, failed])
+  }, [showingSetup, setup, failed])
 
-  const picker = picking && h('div', { className: css.picker },
-    h('p', { className: css.hint }, hasHistory ? labels.introHistory : labels.intro),
-    h('div', { className: css.choices }, agents.map((agent, index) => {
-      const current = currentAgent === agent
-      const login = logins[agent]
-      const loginLabel = !login ? labels.checkLogin : {
-        'signed-in': labels.signedIn, 'signed-out': labels.signIn,
-        'not-installed': labels.notInstalled, unknown: labels.unknown,
-      }[login]
-      return h('button', {
-        type: 'button', className: css.choice, key: agent,
-        ...(index === 0 ? { 'data-modal-autofocus': '' } : {}),
-        onClick: () => {
-          // Re-selecting the session's current route is a no-op, not a new handshake.
-          if (current && login === 'signed-in') {
-            setOpen(false)
-            return
-          }
-          run({ agent }, begin)
-        },
-      },
-      h(AgentMark, { agent }),
-      h('span', { className: css.choiceText },
-        h('strong', null, ONBOARDING_AGENTS[agent]), h('span', { className: css.caption },
-          vendors[agent], current ? ' · ' + labels.current : '')),
-      h('span', { className: css.badge, 'data-current': login === 'signed-in', 'data-login': login }, loginLabel),
-      current ? h(IconCheckOutlineMedium, { size: 16 }) : h(IconChevronRightOutlineRegular, { size: 16 }))
-    })))
+  const loginLabels = {
+    'signed-in': labels.signedIn, 'signed-out': labels.signIn,
+    'not-installed': labels.notInstalled, unknown: labels.unknown,
+  }
+  const items = picking ? agents.map(agent => {
+    const login = logins[agent]
+    return {
+      id: agent,
+      icon: h('span', { className: css.menuIcon, 'aria-hidden': true }, h(AgentMark, { agent })),
+      label: h('span', { className: css.menuLabel },
+        h('span', { className: css.entryText }, ONBOARDING_AGENTS[agent]),
+        currentAgent === agent && h('span', { className: css.srOnly }, labels.current),
+        h('span', { className: css.badge, 'data-login': login }, login ? loginLabels[login] : labels.checkLogin)),
+    }
+  }) : []
 
   const body = setup && h('div', { className: css.body },
     !cancelled && h(Progress, { language, step, failed: failed && !pending }),
@@ -512,14 +495,31 @@ function AgentConnection({
   const entryIcon = failed ? IconWarningOutlineRegular
     : needsAuth ? IconClockOutlineRegular : IconLinkOutlineRegular
   return h('div', { className: css.dock, 'data-mothership-acp-onboarding': true },
-    h(Button, {
-      variant: 'toolbar', size: 'sm', className: css.entry, title: entryLabel, 'aria-label': entryLabel,
-      'aria-haspopup': 'dialog', 'aria-expanded': open, onClick: () => setOpen(true),
-      ...{ 'data-state': failed ? 'failed' : needsAuth ? 'auth' : ongoing ? 'busy' : 'idle' },
-      icon: ongoing && !needsAuth ? h('span', { className: css.spinner })
-        : !setup && currentAgent ? h(AgentMark, { agent: currentAgent }) : h(entryIcon, { size: 15 }),
-    }, h('span', { className: css.entryText }, setup ? action : harness ?? labels.chooser),
-    !setup && h(IconChevronDownOutlineRegular, { size: 12 })),
+    h(Menu, {
+      open: picking, items, selectedId: currentAgent, side: 'top', portal: true, autoFocus: true,
+      className: css.dock, listClassName: css.agentMenu, onClose: dismiss,
+      onSelect: (agent) => {
+        if (!isOnboardingAgent(agent)) return
+        // The current route only needs setup when its CLI is signed out.
+        if (agent === currentAgent && logins[agent] === 'signed-in') return setOpen(false)
+        run({ agent }, begin)
+      },
+      anchor: h('button', {
+        type: 'button', className: css.entry, title: entryLabel, 'aria-label': entryLabel,
+        'aria-haspopup': setup ? 'dialog' : 'menu', 'aria-expanded': open,
+        'data-state': failed ? 'failed' : needsAuth ? 'auth' : ongoing ? 'busy' : 'idle',
+        onClick: () => open ? dismiss() : setOpen(true),
+        onKeyDown: (event) => {
+          if (setup || open || event.key !== 'ArrowDown') return
+          event.preventDefault()
+          setOpen(true)
+        },
+      }, h('span', { className: css.entryIcon, 'aria-hidden': true },
+        ongoing && !needsAuth ? h('span', { className: css.spinner })
+          : !setup && currentAgent ? h(AgentMark, { agent: currentAgent }) : h(entryIcon, { size: 14 })),
+      h('span', { className: css.entryText }, setup ? action : harness ?? labels.chooser),
+      !setup && h('span', { className: css.chevron, 'aria-hidden': true }, h(IconChevronDownOutlineRegular, { size: 12 }))),
+    }),
     !open && setup && h('span', { className: css.srOnly, role: 'status' }, entryLabel),
     !open && needsAuth && notifyLogin && h(Toast, {
       text: entryLabel, icon: h(IconClockOutlineRegular, { size: 16 }),
@@ -528,7 +528,7 @@ function AgentConnection({
     }),
     selected && h(Toast, { tone: 'success', text: selected, onDone: () => setSelected(undefined) }),
     h(Modal, {
-      open, onClose: dismiss, title, headless: true,
+      open: showingSetup, onClose: dismiss, title, headless: true,
       ...(css.dialog === undefined ? {} : { className: css.dialog }),
     }, h('div', { ref: content, tabIndex: -1, className: css.content },
       h('div', { className: css.header },
@@ -536,6 +536,6 @@ function AgentConnection({
         h('h2', null, title),
         h(Button, { size: 'sm', className: css.close, 'aria-label': dismissLabel, title: dismissLabel, onClick: dismiss },
           h(IconCloseOutlineRegular, { size: 16 }))),
-      setup ? body : picker)),
+      body)),
   )
 }

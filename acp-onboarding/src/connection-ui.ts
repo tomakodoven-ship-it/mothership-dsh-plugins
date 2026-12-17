@@ -12,7 +12,6 @@ import type { OnboardingAgent, OnboardingView } from '../../onboarding/contract.
 import { agentIcons } from './agent-icons.ts'
 import css from './MothershipOnboarding.module.css'
 
-export const vendors = { codex: 'OpenAI', claude: 'Anthropic', antigravity: 'Google' } as const
 type Language = 'zh' | 'en'
 
 export function AgentMark({ agent }: { agent: OnboardingAgent }) {

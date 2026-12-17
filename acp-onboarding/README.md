@@ -3,11 +3,11 @@
 在 DeepSeek Harness 当前会话中为 Codex、Claude Code 和 Antigravity 安装所需组件、引导厂商授权，然后使用原生 ACP 会话。
 
 - 包名：`@mothership/dsh-acp-onboarding`
-- 版本：`0.1.10`
+- 版本：`0.1.11`
 
 ## 功能
 
-- 会话输入工具栏默认显示「选择 Agent」，切到外部 Agent 后显示其名称。列表分开显示当前会话的选择和各厂商 CLI 的登录状态，点选后依次显示环境准备、账号授权和连接结果。Host 只检查和安装当前选择需要的组件。
+- 会话输入工具栏默认显示「选择 Agent」，切到外部 Agent 后显示其名称。菜单从输入工具栏上方展开，与旁边的选择器共用菜单交互，当前 Agent 用勾标记，各厂商 CLI 的登录状态另行显示。点选后依次显示环境准备、账号授权和连接结果。Host 只检查和安装当前选择需要的组件。
 - 复用宿主 PATH 中的可执行文件和之前完成的安装。只有登录检查与 ACP 握手都通过才会直接使用。首次授权成功后再写入 Agent 配置，取消不会创建新配置。
 - 安装 Codex 时优先复用适配器附带且支持设备授权的官方 CLI，缺失或不兼容时再安装独立 CLI。大包在工作台内依次解压。
 - 同一会话的选择列表会合并并发登录检查，最多复用 10 秒的检查结果。发起授权后重新核实账号状态。点击已经在使用且已登录的 Agent 会直接回到会话。
@@ -21,7 +21,7 @@
 
 面向 DSH Web `0.2.2-rc.5`。宿主需要 Node.js 24.9 以上版本、npm 和联网能力。安装器覆盖 Linux、macOS 和 Windows 的 arm64、x64。Linux 和 macOS 安装 Antigravity 时需要 `tar`。Windows 可复用 Mothership 本地工作台启动器附带的 Node 和 npm，Antigravity 使用 Google 发布的 Windows 可执行文件。
 
-1. 从本目录构建，或拿到已构建的 `mothership-dsh-acp-onboarding-0.1.10.tgz`。
+1. 从本目录构建，或拿到已构建的 `mothership-dsh-acp-onboarding-0.1.11.tgz`。
 2. 在 DSH 插件管理页添加并启用该 bundle。
 3. 打开有工作区的会话，点击输入工具栏的「选择 Agent」或当前 Agent 名称，然后点选要使用的 Agent。需要授权时，在弹窗打开厂商授权页面。
 4. 空白会话连接成功后会自动选中 Agent，可以直接发送消息。已有消息的会话从「选择 Agent」直接进入切换确认。「新建空白会话」会在同一工作区打开所选 Agent。「交接会话」先生成可编辑的摘要，再由你决定是否发送。
@@ -50,7 +50,7 @@ npm run build
 ```sh
 docker run --rm --user node --env HOME=/data/home --workdir /data/workspace \
   -v "$PWD:/trial:ro" --entrypoint node mothership-dsh:cloud-base-1 \
-  /trial/test/host-smoke.mjs /trial/dist/mothership-dsh-acp-onboarding-0.1.10.tgz codex
+  /trial/test/host-smoke.mjs /trial/dist/mothership-dsh-acp-onboarding-0.1.11.tgz codex
 ```
 
 该测试验证真实依赖安装、授权提示、取消和重试。在干净的工作台还需由用户完成三家厂商的官方登录，并逐一确认收到首条真实回复。

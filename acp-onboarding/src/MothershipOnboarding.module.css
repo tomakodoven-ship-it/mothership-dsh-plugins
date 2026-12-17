@@ -4,18 +4,84 @@
 }
 
 .entry {
-  max-width: 10rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 220px;
+  height: 28px;
+  padding: 0 4px 0 8px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  outline: none;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.entry:focus-visible {
+  box-shadow: 0 0 0 2px var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+}
+
+.entryIcon,
+.menuIcon,
+.chevron {
+  display: inline-flex;
+  flex: 0 0 auto;
 }
 
 .entryText {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+.chevron {
+  color: var(--dsw-alias-label-caption);
+  transition: transform 120ms ease;
+}
+
+.entry[aria-expanded="true"] .chevron {
+  transform: rotate(180deg);
+}
+
+.entryIcon .mark {
+  width: 14px;
+  height: 14px;
+  padding: 0;
+}
+
+.menuIcon .mark {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+}
+
+.agentMenu.agentMenu {
+  min-width: min(230px, calc(100vw - 24px));
+}
+
+.menuLabel {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-width: 0;
+  gap: 12px;
+}
+
+.badge {
+  flex: none;
+  color: var(--dsw-alias-label-tertiary, GrayText);
+  font-size: 11px;
+}
+
 .entry[data-state="auth"] {
   color: var(--dsw-alias-link, #4167cc);
-  background: color-mix(in srgb, currentColor 9%, transparent);
 }
 
 .entry[data-state="failed"],
@@ -25,8 +91,12 @@
   color: var(--dsw-alias-state-error-primary, #ce4444);
 }
 
-.badge[data-current="true"] {
+.badge[data-login="signed-in"] {
   color: var(--dsw-alias-state-success-primary, #16805d);
+}
+
+.badge[data-login="signed-out"] {
+  color: var(--dsw-alias-link, #4167cc);
 }
 
 .dialog.dialog {
@@ -55,7 +125,6 @@
 }
 
 .header,
-.choice,
 .authTitle,
 .time,
 .device,
@@ -88,10 +157,8 @@
   color: var(--muted);
 }
 
-.picker,
 .body,
 .authorization,
-.choiceText,
 .codeLabel {
   display: grid;
   min-width: 0;
@@ -113,44 +180,8 @@
 }
 
 .caption,
-.time,
-.badge {
+.time {
   font-size: 0.75rem;
-}
-
-.choices {
-  border: 1px solid var(--edge);
-  border-radius: 1rem;
-  overflow: hidden;
-}
-
-.choice {
-  box-sizing: border-box;
-  width: 100%;
-  padding: 0.875rem;
-  gap: 0.75rem;
-  font: inherit;
-  color: inherit;
-  background: transparent;
-  border: 0;
-  cursor: pointer;
-  text-align: start;
-  transition: background-color 140ms ease;
-}
-
-.choice + .choice {
-  border-top: 1px solid var(--dsw-alias-border-l2, var(--edge));
-}
-
-.choice > svg {
-  flex: none;
-  color: var(--muted);
-  transition: transform 140ms ease;
-}
-
-.choiceText {
-  flex: 1;
-  gap: 0.0625rem;
 }
 
 .mark {
@@ -163,11 +194,6 @@
 
 .mark[data-agent="claude"] { border-radius: 24%; }
 .mark[data-agent="antigravity"] { object-fit: contain; box-sizing: border-box; padding: 0.15em; }
-
-.badge {
-  color: var(--muted);
-  font-weight: 500;
-}
 
 .steps {
   display: flex;
@@ -344,10 +370,6 @@
   outline-offset: 2px;
 }
 
-.content .choice:focus-visible {
-  outline-offset: -3px;
-}
-
 .srOnly {
   position: absolute;
   width: 1px;
@@ -358,41 +380,31 @@
 }
 
 @media (hover: hover) {
-  .choice:hover,
   .authLink:hover {
     background: var(--dsw-alias-interactive-bg-hover, var(--panel));
   }
 
-  .choice:hover > svg { transform: translateX(2px); }
+  .entry:hover { background: var(--dsw-alias-interactive-bg-hover); }
   .authLink[data-primary="true"]:hover { background: var(--dsw-alias-button-primary-hover, Highlight); }
 }
 
-@media (max-width: 640px) {
+@container (max-width: 460px) {
   .entry[data-state="idle"] .entryText { display: none; }
+}
+
+@media (max-width: 640px) {
   .codeLabel input { font-size: 1rem; }
 }
 
 @media (max-width: 420px) {
   .content { padding: 1rem; }
-  .choice { padding: 0.75rem 0.625rem; gap: 0.5rem; }
   .mark { width: 2rem; height: 2rem; }
   .steps li { flex: 1; flex-direction: column; text-align: center; }
   .steps li:not(:last-child)::after { display: none; }
   .device { padding: 0.625rem; }
-  .badge { max-width: 4em; }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .spinner { animation: none; }
-  .choice, .choice > svg { transition: none; }
-}
-
-.entry .mark {
-  width: 1.0625rem;
-  height: 1.0625rem;
-  padding: 0;
-}
-
-.badge[data-login="signed-out"] {
-  color: var(--dsw-alias-link, var(--accent));
+  .chevron { transition: none; }
 }
