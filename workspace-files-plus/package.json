@@ -1,6 +1,6 @@
 {
   "name": "@local/workspace-files-plus",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "type": "module",
   "description": "Workspace file explorer for the right Sidebar: upload, create, rename, move, delete, download, and reference files in the composer.",

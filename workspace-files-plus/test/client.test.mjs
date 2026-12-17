@@ -707,6 +707,21 @@ await check('Escape closes the confirmation without deleting', async () => {
   assert.equal(calls.filter(call => call.url.includes('/delete')).length, before, 'nothing deleted')
 })
 
+for (const trigger of ['Enter', 'blur']) {
+  await check(`unchanged inline rename closes without a request on ${trigger}`, async () => {
+    menuFor({ sessionId: 's1', dir: 'docs', entries: [{ name: 'plan.md', kind: 'file', path: 'docs/plan.md' }] })
+      .find(action => action.id === 'rename').run()
+    const editor = () => find(render(), node => node.props?.['aria-label'] === '重命名')[0]
+    const input = editor()
+    const before = calls.length
+    if (trigger === 'Enter') input.props.onKeyDown({ key: 'Enter', preventDefault() {} })
+    else input.props.onBlur()
+    await hooks.settle()
+    assert.equal(editor(), undefined, 'editor closed')
+    assert.equal(calls.slice(before).some(call => call.url.includes('/rename')), false, 'no rename submitted')
+  })
+}
+
 await check('a rename started from the menu is not joined twice', async () => {
   menuFor({ sessionId: 's1', dir: 'docs', entries: [{ name: 'plan.md', kind: 'file', path: 'docs/plan.md' }] })
     .find(action => action.id === 'rename').run()
@@ -909,6 +924,19 @@ await check('selection has visible-only select all, clear and zero-selection dis
     assert.equal(items(rendered).filter(row => row.props['aria-selected']).length, items(rendered).length, 'visible selected')
     click(mobileClass(rendered, 'wfp-selectBar')[0].children[2]); render()
     assert.equal(find(byClass(rendered, 'wfp-bulk')[0], node => node.type === 'button' && node.props.disabled).length, 5, 'all disabled at zero')
+    click(mobileClass(rendered, 'wfp-selectBar')[0].children[0]); render()
+  } finally { restore() }
+})
+await check('confirming an unchanged folder name on mobile closes the dialog without renaming', async () => {
+  const restore = longPress(item(rendered, 'docs'))
+  try {
+    click(bulkButton('重命名')); render()
+    const before = calls.length
+    click(dialogButton(mobileClass(rendered, 'wfp-editDialog')[0], '确定'))
+    await tickPromises(); render()
+    assert.equal(mobileClass(rendered, 'wfp-editDialog').length, 0, 'dialog closed')
+    assert.equal(calls.slice(before).some(call => call.url.includes('/rename')), false, 'no rename submitted')
+    assert.equal(item(rendered, 'docs').props['aria-selected'], true, 'selection retained')
     click(mobileClass(rendered, 'wfp-selectBar')[0].children[0]); render()
   } finally { restore() }
 })
