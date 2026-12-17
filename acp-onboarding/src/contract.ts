@@ -27,6 +27,7 @@ export interface OnboardingProfile {
   args: string[]
   path: string
   caFile?: string
+  codexPath?: string
   loginRequired?: boolean
 }
 
@@ -38,7 +39,7 @@ export interface OnboardingView {
   expiresAt?: number
   deviceCode?: string
   acceptsCode?: boolean
-  error?: 'unsupported-host' | 'install-failed' | 'login-failed' | 'auth-check-failed'
+  error?: 'unsupported-host' | 'install-failed' | 'login-failed' | 'login-rejected' | 'auth-check-failed'
 }
 
 export type OnboardingAction = 'prepare' | 'status' | 'login' | 'code' | 'cancel'

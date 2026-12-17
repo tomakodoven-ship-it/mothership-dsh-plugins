@@ -999,7 +999,7 @@ index c5b29c2..6ccd18b 100644
                edit({ command: value })
              },
 diff --git a/src/contract/account-usage.ts b/src/contract/account-usage.ts
-index 91fe9a1..38a8dfe 100644
+index 91fe9a1..2abadac 100644
 --- a/src/contract/account-usage.ts
 +++ b/src/contract/account-usage.ts
 @@ -1,7 +1,4 @@
@@ -1010,15 +1010,30 @@ index 91fe9a1..38a8dfe 100644
 
  import type { AcpAccountProvider } from './remote.ts'
 
-@@ -24,7 +21,6 @@ export function accountUsageProvider(
+@@ -24,11 +21,10 @@ export function accountUsageProvider(
    if (retiredAgentReason(id, config)) return undefined
    const runtime = effectiveRuntimeOf(id, config)
    const file = config.command.split(/[\\/]/).at(-1)?.toLowerCase()
 -  if ((runtime === undefined || runtime === 'devin') && isLocalDevinReviewProfile(config)) return 'devin'
++  const codex = launchArgs(config, 'codex-acp')
    if (
      (runtime === undefined || runtime === 'codex') &&
-     /^codex-acp(?:\.(?:cmd|exe))?$/.test(file ?? '') &&
-@@ -58,24 +54,6 @@ interface AcpAccountUsageLink {
+-    /^codex-acp(?:\.(?:cmd|exe))?$/.test(file ?? '') &&
+-    config.args.length === 0
++    codex?.length === 0
+   ) {
+     // The wrapper's ACP path applies these overrides; its 'cli app-server' path skips them.
+     // The local subprocess provider inherits these non-secret-shaped keys; profile overrides win.
+@@ -45,7 +41,7 @@ export function accountUsageProvider(
+   }
+   if (
+     (runtime === undefined || runtime === 'antigravity') &&
+-    file === 'agy' &&
++    (file === 'agy' || file === 'agy.exe') &&
+     config.args[0] === 'acp' &&
+     (config.args.length === 1 || (config.args.length === 2 && config.args[1] === '--stdio'))
+   )
+@@ -58,28 +54,10 @@ interface AcpAccountUsageLink {
    readonly site: 'cn' | 'intl' | 'provider'
  }
 
@@ -1043,7 +1058,24 @@ index 91fe9a1..38a8dfe 100644
  function launchArgs(
    config: Pick<AcpAgentConfig, 'command' | 'args'>,
    binary: string,
-@@ -96,43 +74,12 @@ function launchArgs(
+-  registryPackage: RegExp,
++  registryPackage?: RegExp,
+ ): readonly string[] | undefined {
+   const file = config.command
+     .split(/[\\/]/)
+@@ -87,7 +65,10 @@ function launchArgs(
+     ?.toLowerCase()
+     .replace(/\.(cmd|exe)$/, '')
+   if (file === binary) return config.args
+-  if (file !== 'npx') return undefined
++  const script = config.args[0]?.replaceAll('\\', '/')
++  if (file === 'node' && script && absolutePath(script) &&
++      script.endsWith('/node_modules/@agentclientprotocol/' + binary + '/dist/index.js')) return config.args.slice(1)
++  if (file !== 'npx' || !registryPackage) return undefined
+   const index = config.args[0] === '-y' || config.args[0] === '--yes' ? 1 : 0
+   return registryPackage.test(config.args[index] ?? '') ? config.args.slice(index + 1) : undefined
+ }
+@@ -96,43 +77,12 @@ function launchArgs(
  export function accountUsageLinks(
    id: string,
    config: Pick<AcpAgentConfig, 'command' | 'args' | 'env' | 'runtime'>,
@@ -5093,9 +5125,10 @@ index ae8341a..8f70f5a 100644
     * most 8). Extra sessions are created only after independent thought/model
     * controls are advertised; each session's configuration writes stay serial. */
 diff --git a/src/remote/account/cli.ts b/src/remote/account/cli.ts
+index d988458..01b33d8 100644
 --- a/src/remote/account/cli.ts
 +++ b/src/remote/account/cli.ts
-@@ -3,7 +3,7 @@
+@@ -3,7 +3,7 @@ import type { Readable, Writable } from 'node:stream'
  import type { AcpAgentConfig } from '../../contract/agent-config.ts'
  import type { SubprocessSeam } from '../../runtime/process/subprocess.ts'
  import { stopSubprocess } from '../../runtime/process/cleanup.ts'
@@ -5104,7 +5137,7 @@ diff --git a/src/remote/account/cli.ts b/src/remote/account/cli.ts
 
  const MAX_OUTPUT_BYTES = 512 * 1024
 
-@@ -39,42 +39,69 @@
+@@ -39,42 +39,70 @@ async function codexAccount(stdin: Writable, stdout: Readable): Promise<AccountF
    send('initialize', 1, { clientInfo: { name: 'dsh_acp_adapter', version: '1' } })
    if (!(await reply(1))) throw new Error('Codex account query handshake failed')
    send('initialized')
@@ -5154,12 +5187,13 @@ diff --git a/src/remote/account/cli.ts b/src/remote/account/cli.ts
 +  agy: boolean,
 +): Promise<AccountFields> {
 +  const args = agy ? ['usage', '--json'] : ['cli', 'app-server']
-+  const env = agy ? { ...profile.env, BROWSER: '/bin/false' } : profile.env
-+  const handle = seam.spawn({ argv: [profile.command, ...args], env, cwd: tmpdir(), graceMs: 300, signal })
++  const env = agy && !/\.exe$/i.test(profile.command) ? { ...profile.env, BROWSER: '/bin/false' } : profile.env
++  const entry = !agy && /(?:^|[\\/])node(?:\.exe)?$/i.test(profile.command) ? profile.args.slice(0, 1) : []
++  const handle = seam.spawn({ argv: [profile.command, ...entry, ...args], env, cwd: tmpdir(), graceMs: 300, signal })
    const done = handle.done.catch(() => null)
-+  const stopped = Promise.withResolvers<null>()
-   const { stdin, stdout } = handle
--  const stopped = Promise.withResolvers<null>()
+-  const { stdin, stdout } = handle
+   const stopped = Promise.withResolvers<null>()
++  const { stdin, stdout } = handle
    const interrupt = () => {
      stopped.resolve(null)
      stdout?.destroy()
@@ -5265,49 +5299,51 @@ diff --git a/src/remote/account/fields.ts b/src/remote/account/fields.ts
    return fields.plan !== null || fields.credits !== null || fields.windows.length > 0
  }
 diff --git a/src/remote/account/service.ts b/src/remote/account/service.ts
+index 6bb4df3..03ba9f2 100644
 --- a/src/remote/account/service.ts
 +++ b/src/remote/account/service.ts
-@@ -49,18 +49,22 @@
+@@ -49,18 +49,23 @@ export class AccountUsageService {
      if (!provider) return UNSUPPORTED
      if (!this.subprocess.ok || this.subprocess.seam.localExecution !== true) return { ...UNSUPPORTED, provider }
      const seam = this.subprocess.seam
 -    if (provider === 'antigravity' && (this.platform !== 'darwin' || !seam.spawnTerminal))
-+    const terminal = provider === 'antigravity' && this.platform !== 'linux'
-+    if (terminal && (this.platform !== 'darwin' || !seam.spawnTerminal))
++    const terminal = provider === 'antigravity' && this.platform === 'darwin'
++    if (provider === 'antigravity' &&
++        (terminal ? !seam.spawnTerminal : !['linux', 'win32'].includes(this.platform)))
        return { ...UNSUPPORTED, provider }
      let entry = this.entries.get(id)
      if (!entry) {
        entry = { key: key(id, profile), stop: new AbortController() }
        this.entries.set(id, entry)
      }
+-    if (entry.pending) return await entry.pending
+-    if (!refresh) {
+-      if (entry.value && Date.now() - (entry.value.checkedAt ?? 0) < 60_000) return entry.value
+-      if (provider === 'antigravity') return entry.value ?? { ...EMPTY, status: 'available', provider }
 +    if (!refresh && entry.value?.status === 'ready') {
 +      const age = Date.now() - (entry.value.checkedAt ?? 0)
 +      if (age >= 0 && age < 60_000 && !entry.pending) return entry.value
 +      if (age >= 0 && age < 300_000) return { ...entry.value, stale: true }
-+    }
-     if (entry.pending) return await entry.pending
--    if (!refresh) {
--      if (entry.value && Date.now() - (entry.value.checkedAt ?? 0) < 60_000) return entry.value
--      if (provider === 'antigravity') return entry.value ?? { ...EMPTY, status: 'available', provider }
--    }
+     }
++    if (entry.pending) return await entry.pending
 +    // Never launch the macOS private terminal for a speculative read.
 +    if (!refresh && terminal) return { ...EMPTY, status: 'available', provider }
      const settled = entry
      const operation = this.query(profile, provider, entry.stop.signal)
        .then((value) => {
-@@ -77,6 +81,11 @@
-     this.inFlight.add(operation)
-     entry.pending = operation
+@@ -79,6 +84,11 @@ export class AccountUsageService {
      return await operation
-+  }
-+
+   }
+
 +  invalidate(id: string): void {
 +    this.entries.get(id)?.stop.abort()
 +    this.entries.delete(id)
-   }
-
++  }
++
    async close(): Promise<void> {
-@@ -96,9 +105,9 @@
+     this.closed = true
+     const entries = [...this.entries.values()]
+@@ -96,9 +106,9 @@ export class AccountUsageService {
      const signal = AbortSignal.any([lifetime, AbortSignal.timeout(provider === 'antigravity' ? 25_000 : 10_000)])
      try {
        const fields =

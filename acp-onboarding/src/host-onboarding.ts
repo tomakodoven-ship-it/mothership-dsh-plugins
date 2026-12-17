@@ -43,11 +43,12 @@ function launchVendorLogin(agent: OnboardingAgent, cli: string, profile: Onboard
       ...vendorEnvironment(),
       PATH: profile.path,
       ...(profile.caFile === undefined ? {} : { SSL_CERT_FILE: profile.caFile }),
-      BROWSER: '/bin/false',
+      ...(process.platform === 'win32' ? {} : { BROWSER: '/bin/false' }),
       NO_COLOR: '1',
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
     },
     stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
   })
 }
 
@@ -157,12 +158,13 @@ export class AgentOnboarding {
     }
     attempt.child = child
     // The process output may contain credentials. Extract only allowlisted values, never relay or log the raw text.
-    let url: string | undefined, deviceCode: string | undefined, acceptsCode = false
+    let url: string | undefined, deviceCode: string | undefined, acceptsCode = false, rejected = false
     for (const stream of [child.stdout, child.stderr]) {
       let buffer = ''
       stream.setEncoding('utf8').on('data', (chunk: string) => {
-        if (attempt.view.phase !== 'starting-login') return
         buffer = (buffer + chunk).slice(-16_384)
+        rejected ||= /\b403\s+forbidden\b|\b(?:http|status(?: code)?)\s*[:=]?\s*403\b/i.test(buffer)
+        if (attempt.view.phase !== 'starting-login') return
         const details = loginDetails(agent, buffer)
         url ??= details.url
         deviceCode ??= details.deviceCode
@@ -187,7 +189,7 @@ export class AgentOnboarding {
     child.once('close', (code) => {
       if (attempt.controller.signal.aborted) return
       if (code !== 0) {
-        this.finish(attempt, 'failed', 'login-failed')
+        this.finish(attempt, 'failed', rejected ? 'login-rejected' : 'login-failed')
         return
       }
       if (agent !== 'claude') {

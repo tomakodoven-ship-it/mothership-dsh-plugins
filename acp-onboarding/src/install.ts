@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { constants, createWriteStream } from 'node:fs'
 import { access, chmod, mkdir, mkdtemp, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { delimiter, dirname, join } from 'node:path'
+import { basename, delimiter, dirname, extname, isAbsolute, join, win32 } from 'node:path'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -24,7 +24,9 @@ const COMPONENTS = {
 const GOOGLE_MANIFEST = 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app'
 const REGISTRY = 'https://registry.npmjs.org/'
 const MAX_RELEASE_BYTES = 250 * 1024 * 1024
+const MAX_WINDOWS_RELEASE_BYTES = 384 * 1024 * 1024
 const commandOutput = promisify(execFile)
+const windows = process.platform === 'win32'
 
 async function executable(file: string): Promise<boolean> {
   try {
@@ -38,18 +40,26 @@ async function executable(file: string): Promise<boolean> {
 export async function findExecutable(bin: string, path: string): Promise<string | undefined> {
   for (const entry of path.split(delimiter)) {
     // Empty and relative PATH entries depend on the current project directory.
-    if (!entry.startsWith('/')) continue
-    const file = join(entry, bin)
+    if (windows ? !windowsAbsolute(entry) : !isAbsolute(entry)) continue
+    const file = join(entry, windows && !extname(bin) ? bin + '.exe' : bin)
     if (await executable(file)) return file
   }
 }
 
+function windowsAbsolute(file: string): boolean {
+  return /^(?:[a-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/i.test(file)
+}
+
 /** Keep host credentials out of vendor installer and login processes. */
-export function vendorEnvironment(): NodeJS.ProcessEnv {
-  return Object.fromEntries(
-    Object.entries(process.env).filter(([key]) =>
-      /^(HOME|USER|LOGNAME|LANG|LC_.*|PATH|XDG_(?:CONFIG|DATA|STATE|CACHE)_HOME|HTTPS?_PROXY|ALL_PROXY|NO_PROXY|https?_proxy|all_proxy|no_proxy|NODE_EXTRA_CA_CERTS|SSL_CERT_(?:FILE|DIR))$/.test(key)),
-  )
+export function vendorEnvironment(source = process.env, onWindows = windows): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {}
+  for (const [name, value] of Object.entries(source)) {
+    // Windows treats Path and PATH as one key. Canonicalize before applying overrides.
+    const key = onWindows ? name.toUpperCase() : name
+    if (/^(HOME|USER|LOGNAME|LANG|LC_.*|PATH|XDG_(?:CONFIG|DATA|STATE|CACHE)_HOME|HTTPS?_PROXY|ALL_PROXY|NO_PROXY|https?_proxy|all_proxy|no_proxy|NODE_EXTRA_CA_CERTS|SSL_CERT_(?:FILE|DIR))$/.test(key) ||
+      (onWindows && /^(APPDATA|LOCALAPPDATA|USERPROFILE|USERNAME|SYSTEMROOT|SYSTEMDRIVE|WINDIR|HOMEDRIVE|HOMEPATH|TEMP|TMP|PATHEXT|COMSPEC|PROGRAMFILES(?:\(X86\))?|PROGRAMW6432)$/.test(key))) env[key] = value
+  }
+  return env
 }
 
 function run(file: string, args: string[], signal: AbortSignal, output?: string): Promise<void> {
@@ -58,6 +68,7 @@ function run(file: string, args: string[], signal: AbortSignal, output?: string)
       cwd: homedir(),
       env: vendorEnvironment(),
       signal,
+      windowsHide: true,
       stdio: ['ignore', output ? 'pipe' : 'ignore', 'ignore'],
     })
     child.once('error', reject)
@@ -71,13 +82,14 @@ function run(file: string, args: string[], signal: AbortSignal, output?: string)
   })
 }
 
-function hostTarget(): string {
-  if (!['linux', 'darwin'].includes(process.platform) || !['x64', 'arm64'].includes(process.arch))
+export function hostTarget(platform = process.platform, architecture = process.arch): string {
+  if (!['linux', 'darwin', 'win32'].includes(platform) || !['x64', 'arm64'].includes(architecture))
     throw new UnsupportedHost()
-  const arch = process.arch === 'x64' ? 'amd64' : 'arm64'
+  const arch = architecture === 'x64' ? 'amd64' : 'arm64'
+  if (platform !== 'linux') return `${platform === 'win32' ? 'windows' : platform}_${arch}`
   const report = process.report.getReport() as { header?: { glibcVersionRuntime?: string } }
   const glibc = report.header?.glibcVersionRuntime !== undefined
-  return `${process.platform}_${arch}${process.platform === 'linux' && !glibc ? '_musl' : ''}`
+  return `linux_${arch}${glibc ? '' : '_musl'}`
 }
 
 // Only retry transient transport or gateway errors, never integrity or origin failures.
@@ -93,18 +105,31 @@ async function fetchOk(url: URL, signal: AbortSignal) {
   }
 }
 
+export function agyReleaseFormat(target: string, manifest: { url?: string; sha512?: string }) {
+  const nativeWindows = target.startsWith('windows_')
+  const suffix = target === 'windows_amd64' ? '/cli_windows_x64.exe' : target === 'windows_arm64' ? '/cli_windows_arm64.exe' : '.tar.gz'
+  const url = new URL(manifest.url ?? '')
+  if (url.origin !== 'https://storage.googleapis.com' || url.username || url.password ||
+    !url.pathname.startsWith('/antigravity-public/antigravity-cli/') ||
+    !url.pathname.endsWith(suffix) || !/^[a-f0-9]{128}$/i.test(manifest.sha512 ?? ''))
+    throw new Error('Unrecognized Google release')
+  return {
+    url,
+    name: nativeWindows ? 'agy.exe' : 'dist.tar.gz',
+    sha512: manifest.sha512!.toLowerCase(),
+    // Google publishes a compressed archive on Unix and an uncompressed EXE on Windows.
+    maxBytes: nativeWindows ? MAX_WINDOWS_RELEASE_BYTES : MAX_RELEASE_BYTES,
+  }
+}
+
 async function installAgy(directory: string, target: string, signal: AbortSignal) {
   const manifest = await new Response(await fetchOk(new URL(`/manifests/${target}.json`, GOOGLE_MANIFEST), signal)).json() as {
     url?: string
     sha512?: string
   }
-  const archiveUrl = new URL(manifest.url ?? '')
-  if (archiveUrl.origin !== 'https://storage.googleapis.com' ||
-      !archiveUrl.pathname.startsWith('/antigravity-public/antigravity-cli/') ||
-      !archiveUrl.pathname.endsWith('.tar.gz') || !/^[a-f0-9]{128}$/i.test(manifest.sha512 ?? ''))
-    throw new Error('Unrecognized Google release')
-  const archive = join(directory, 'dist.tar.gz')
-  const body = await fetchOk(archiveUrl, signal)
+  const release = agyReleaseFormat(target, manifest)
+  const archive = join(directory, release.name)
+  const body = await fetchOk(release.url, signal)
   let bytes = 0
   const hash = createHash('sha512')
   await pipeline(
@@ -113,7 +138,7 @@ async function installAgy(directory: string, target: string, signal: AbortSignal
     new Transform({
       transform(data: Buffer, _encoding, callback) {
         bytes += data.length
-        if (bytes > MAX_RELEASE_BYTES) return callback(new Error('Release archive exceeds size limit'))
+        if (bytes > release.maxBytes) return callback(new Error('Release download exceeds size limit'))
         hash.update(data)
         callback(null, data)
       },
@@ -121,7 +146,11 @@ async function installAgy(directory: string, target: string, signal: AbortSignal
     createWriteStream(archive, { flags: 'wx', mode: 0o600 }),
     { signal },
   )
-  if (hash.digest('hex') !== manifest.sha512!.toLowerCase()) throw new Error('Release checksum mismatch')
+  if (hash.digest('hex') !== release.sha512) throw new Error('Release checksum mismatch')
+  if (release.name === 'agy.exe') {
+    await run(archive, ['--version'], signal)
+    return
+  }
   const file = join(directory, 'agy')
   await run('tar', ['-xOzf', archive, 'antigravity'], signal, file)
   await chmod(file, 0o700)
@@ -130,52 +159,104 @@ async function installAgy(directory: string, target: string, signal: AbortSignal
 }
 
 const home = homedir()
-const installRoot = join(home, '.local', 'share', 'mothership-acp')
-const hostPath = [process.env.PATH ?? '', join(home, '.local', 'bin')].join(delimiter)
+const localAppData = process.env.LOCALAPPDATA
+const installRoot = windows
+  ? join(localAppData && windowsAbsolute(localAppData) ? localAppData : join(home, 'AppData', 'Local'), 'Mothership', 'ACP')
+  : join(home, '.local', 'share', 'mothership-acp')
+const hostPathEntries = [process.env.PATH ?? '', join(home, '.local', 'bin')]
+if (windows && process.env.APPDATA && windowsAbsolute(process.env.APPDATA))
+  hostPathEntries.push(join(process.env.APPDATA, 'npm'))
+const hostPath = hostPathEntries.join(delimiter)
+type ComponentName = keyof typeof COMPONENTS | 'agy'
 
-function componentPaths(name: keyof typeof COMPONENTS | 'agy') {
+/** npm's .cmd shims require a shell on Windows. Resolve the package entry instead. */
+export function windowsPackageFiles(name: Exclude<ComponentName, 'agy'>, prefix: string, arch: string): string[] {
+  if (!['x64', 'arm64'].includes(arch)) throw new UnsupportedHost()
+  const modules = win32.join(prefix, 'node_modules')
+  if (name === 'codex') {
+    const triple = arch === 'x64' ? 'x86_64-pc-windows-msvc' : 'aarch64-pc-windows-msvc'
+    const alias = ['@openai', 'codex-win32-' + arch, 'vendor', triple, 'bin', 'codex.exe']
+    return [modules, win32.join(modules, '@openai', 'codex', 'node_modules')].map(root => win32.join(root, ...alias))
+  }
+  if (name === 'claude') return [win32.join(modules, '@anthropic-ai', 'claude-code', 'bin', 'claude.exe')]
+  return [win32.join(modules, '@agentclientprotocol', name, 'dist', 'index.js')]
+}
+
+async function installedComponent(name: ComponentName, prefix: string): Promise<string | undefined> {
+  const paths = windows && name !== 'agy'
+    ? windowsPackageFiles(name, prefix, process.arch)
+    : [join(prefix, name === 'agy' ? (windows ? 'agy.exe' : 'agy') : join('node_modules', '.bin', COMPONENTS[name].bin))]
+  for (const file of paths) if (await executable(file)) return file
+}
+
+function componentPaths(name: ComponentName) {
   const entry = name === 'agy' ? undefined : COMPONENTS[name]
   const bin = entry?.bin ?? 'agy'
   const destination = join(installRoot, entry?.package.split('/').at(-1) ?? 'agy')
-  const relativeBin = entry ? join('node_modules', '.bin', bin) : bin
-  return { entry, bin, destination, relativeBin, installed: join(destination, relativeBin) }
+  return { entry, bin, destination }
 }
 
-async function existingComponent(name: keyof typeof COMPONENTS | 'agy', signal: AbortSignal) {
-  const { bin, installed } = componentPaths(name)
+async function existingComponent(name: ComponentName, signal: AbortSignal) {
+  const { bin, destination } = componentPaths(name)
   const found = await findExecutable(bin, hostPath)
   if (found && await supportsVendorFlags(found, name, signal)) return found
-  if (await executable(installed)) return installed
+  if (windows && name !== 'agy') {
+    for (const entry of hostPath.split(delimiter)) {
+      if (!windowsAbsolute(entry)) continue
+      const prefix = basename(entry).toLowerCase() === '.bin' ? dirname(dirname(entry)) : entry
+      const file = await installedComponent(name, prefix)
+      if (file && await supportsVendorFlags(file, name, signal)) return file
+    }
+  }
+  const installed = await installedComponent(name, destination)
+  if (installed) return installed
   if (name === 'codex') {
     // The pinned codex-acp package already installs its compatible official CLI.
     // Only consider the plugin's own tree, never a workspace node_modules directory.
-    const bundled = join(dirname(componentPaths('codex-acp').installed), 'codex')
-    if (await executable(bundled) && await supportsVendorFlags(bundled, 'codex', signal)) return bundled
+    const bundled = await installedComponent('codex', componentPaths('codex-acp').destination)
+    if (bundled && await supportsVendorFlags(bundled, 'codex', signal)) return bundled
   }
 }
 
-async function component(name: keyof typeof COMPONENTS | 'agy', target: string, signal: AbortSignal) {
+async function installNpmPackage(staging: string, name: string, signal: AbortSignal) {
+  const global = join(staging, 'global.npmrc')
+  const user = windows ? join(staging, 'user.npmrc') : '/dev/null'
+  const args = ['install', '--prefix', staging, '--registry', REGISTRY, '--no-audit', '--no-fund',
+    `--userconfig=${user}`, `--globalconfig=${global}`, '--save-exact', name]
+  if (!windows) return run('npm', args, signal)
+  // The Mothership launcher ships npm beside its node.exe. Also support a standard Node installation on PATH.
+  for (const dir of [dirname(process.execPath), ...hostPath.split(delimiter)]) {
+    if (!windowsAbsolute(dir)) continue
+    const npm = join(dir, 'node_modules', 'npm', 'bin', 'npm-cli.js')
+    if (await executable(npm)) return run(process.execPath, [npm, ...args], signal)
+  }
+  throw new Error('npm CLI is missing')
+}
+
+async function component(name: ComponentName, target: string, signal: AbortSignal) {
   const existing = await existingComponent(name, signal)
   if (existing) return existing
-  const { entry, destination, relativeBin, installed } = componentPaths(name)
+  const { entry, destination } = componentPaths(name)
   await mkdir(installRoot, { mode: 0o700, recursive: true })
   const staging = await mkdtemp(join(installRoot, '.install-'))
   try {
     if (entry) {
-      await run('npm', ['install', '--prefix', staging, '--registry', REGISTRY, '--no-audit', '--no-fund', '--userconfig=/dev/null', `--globalconfig=${join(staging, 'global.npmrc')}`, '--save-exact', entry.package], signal)
+      await installNpmPackage(staging, entry.package, signal)
     } else {
       await installAgy(staging, target, signal)
     }
-    if (!await executable(join(staging, relativeBin))) throw new Error('Installed CLI is missing')
+    if (!await installedComponent(name, staging)) throw new Error('Installed CLI is missing')
     signal.throwIfAborted()
     await rename(staging, destination).catch(async (error: unknown) => {
       // Another Host process using the same HOME may have published this version first.
-      if (!await executable(installed)) throw error
+      if (!await installedComponent(name, destination)) throw error
     })
+    const installed = await installedComponent(name, destination)
+    if (!installed) throw new Error('Installed CLI is missing')
+    return installed
   } finally {
     await rm(staging, { recursive: true, force: true })
   }
-  return installed
 }
 
 async function supportsVendorFlags(file: string, name: string, signal: AbortSignal) {
@@ -189,6 +270,7 @@ async function supportsVendorFlags(file: string, name: string, signal: AbortSign
   try {
     const { stdout } = await commandOutput(file, check.args, {
       cwd: homedir(), env: vendorEnvironment(), signal, timeout: 5000, maxBuffer: 64 * 1024,
+      windowsHide: true,
     })
     return stdout.includes(check.option)
   } catch {
@@ -205,6 +287,7 @@ export async function claudeLoggedIn(cli: string, profile: OnboardingProfile, si
       cwd: homedir(), env: { ...vendorEnvironment(), PATH: profile.path,
         ...(profile.caFile ? { SSL_CERT_FILE: profile.caFile } : {}) },
       timeout: 10000, maxBuffer: 64 * 1024, signal,
+      windowsHide: true,
     })
     output = stdout
   } catch (error) {
@@ -233,6 +316,7 @@ async function signedIn(agent: OnboardingAgent, cli: string, profile: Onboarding
       cwd: homedir(), env: { ...vendorEnvironment(), PATH: profile.path,
         ...(profile.caFile ? { SSL_CERT_FILE: profile.caFile } : {}) },
       timeout: 10000, maxBuffer: 64 * 1024, signal,
+      windowsHide: true,
     })
     return true
   } catch (cause) {
@@ -245,6 +329,7 @@ async function signedIn(agent: OnboardingAgent, cli: string, profile: Onboarding
 
 export async function inspectLogin(agent: OnboardingAgent): Promise<LoginState> {
   try {
+    hostTarget()
     const signal = AbortSignal.timeout(12000)
     const cli = await existingComponent(agent === 'antigravity' ? 'agy' : agent, signal)
     if (!cli) return 'not-installed'
@@ -268,6 +353,8 @@ function certificateFile() {
 
 async function resolveCertificateFile() {
   if (process.env.SSL_CERT_FILE) return process.env.SSL_CERT_FILE
+  // Windows vendor CLIs can use their native/system trust store.
+  if (windows) return
   for (const standardPath of ['/etc/ssl/certs/ca-certificates.crt', '/etc/ssl/cert.pem']) {
     try {
       await access(standardPath, constants.R_OK)
@@ -301,9 +388,10 @@ export async function installAgent(agent: OnboardingAgent, signal: AbortSignal):
   const caFile = await certificateFile()
   signal.throwIfAborted()
   const profile: OnboardingProfile = {
-    command,
-    args: agent === 'antigravity' ? ['acp'] : [],
+    command: windows && extname(command) === '.js' ? process.execPath : command,
+    args: agent === 'antigravity' ? ['acp'] : windows && extname(command) === '.js' ? [command] : [],
     path: [...new Set([dirname(cli), dirname(command), hostPath])].join(delimiter),
+    ...(windows && agent === 'codex' ? { codexPath: cli } : {}),
     ...(caFile === undefined ? {} : { caFile }),
   }
   profile.loginRequired = !await signedIn(agent, cli, profile, signal)

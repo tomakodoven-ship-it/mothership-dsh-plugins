@@ -74,6 +74,7 @@ const copy = {
     unsupported: '当前工作台不支持自动安装此 Agent。',
     installFailed: '组件安装失败，请重试。',
     loginFailed: '授权未完成，请重试。',
+    loginRejected: '厂商拒绝了此次授权请求（HTTP 403）。请检查账号和服务可用地区。',
     expired: '连接请求已过期，请重新连接。',
     cancelled: '已取消连接。',
   },
@@ -122,6 +123,7 @@ const copy = {
     unsupported: 'This workbench cannot install this agent automatically.',
     installFailed: 'Couldn’t install the required components. Try again.',
     loginFailed: 'Authorization did not complete. Try again.',
+    loginRejected: 'The provider declined this authorization request (HTTP 403). Check your account and supported regions.',
     expired: 'This connection request expired. Connect again.',
     cancelled: 'Connection cancelled.',
   },
@@ -318,7 +320,11 @@ function AgentConnection({
         name: ONBOARDING_AGENTS[agent],
         command: profile.command,
         argsText: profile.args.join('\n'),
-        envText: [`PATH=${profile.path}`, ...(profile.caFile ? [`SSL_CERT_FILE=${profile.caFile}`] : [])].join('\n'),
+        envText: [
+          `PATH=${profile.path}`,
+          ...(profile.caFile ? [`SSL_CERT_FILE=${profile.caFile}`] : []),
+          ...(profile.codexPath ? [`CODEX_PATH=${profile.codexPath}`] : []),
+        ].join('\n'),
         loginHint: '',
       }, { checkAfterSave: false })
       if (failure !== undefined) throw new ConnectionError(labels.configureFailed)
@@ -406,11 +412,12 @@ function AgentConnection({
   const cancelled = view?.phase === 'cancelled'
   const failed = !!error || view?.phase === 'expired' || view?.phase === 'failed'
   const step = setup?.verified || view?.phase === 'logged-in' || view?.phase === 'verifying' ? 2
-    : needsAuth || view?.phase === 'starting-login' || view?.error === 'login-failed' ||
+    : needsAuth || view?.phase === 'starting-login' || view?.error === 'login-failed' || view?.error === 'login-rejected' ||
       view?.error === 'auth-check-failed' || view?.phase === 'expired' ? 1 : 0
   const message = error || (view?.phase === 'expired' ? labels.expired
     : view?.error === 'unsupported-host' ? labels.unsupported
     : view?.error === 'install-failed' ? labels.installFailed
+    : view?.error === 'login-rejected' ? labels.loginRejected
     : view?.error === 'auth-check-failed' ? labels.authCheck : labels.loginFailed)
   const status = (switching || setup?.verified) ? labels.switching : view?.phase === 'starting-login' ? labels.startLogin
     : view?.phase === 'verifying' ? labels.verify

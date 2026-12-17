@@ -96,6 +96,21 @@ test('Linux agy uses read-only JSON usage with the profile CA and only exposes v
   await service.close()
 })
 
+test('Windows quota reads use the selected native executable or ACP JS entry', async () => {
+  const codex = fixture({ platform: 'win32' })
+  const agy = fixture({ agy: true, platform: 'win32' })
+  const node = 'C:\\Node\\node.exe'
+  const adapter = 'C:\\Local AppData\\node_modules\\@agentclientprotocol\\codex-acp\\dist\\index.js'
+  const binary = 'C:\\Local AppData\\agy.exe'
+  Object.assign(codex.profiles.get('x'), { command: node, args: [adapter] })
+  Object.assign(agy.profiles.get('x'), { command: binary })
+  assert.equal((await codex.service.read('x', false)).status, 'ready')
+  assert.deepEqual(codex.calls[0].argv, [node, adapter, 'cli', 'app-server'])
+  assert.equal((await agy.service.read('x', false)).status, 'ready')
+  assert.deepEqual(agy.calls[0], { argv: [binary, 'usage', '--json'], env: { SSL_CERT_FILE: '/roots' } })
+  await Promise.all([codex.service.close(), agy.service.close()])
+})
+
 test('only a stalled Codex read retries, and only within its Host deadline', async t => {
   const timeout = AbortSignal.timeout.bind(AbortSignal)
   const first = new AbortController()

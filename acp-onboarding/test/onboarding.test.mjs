@@ -91,6 +91,20 @@ test('expired attempts and unsupported hosts report distinct statuses', async ()
   frozen.dispose()
 })
 
+test('vendor HTTP 403 produces a stable error without exposing login command output', async () => {
+  const manager = new AgentOnboarding(async () => prepared, () =>
+    spawn(process.execPath, ['-e', 'console.error("device code request failed: 403 Forbidden private-data");process.exitCode=1']),
+  )
+  try {
+    const { id } = manager.execute('owner', 'codex', 'prepare')
+    await phase(manager, 'owner', 'codex', id, 'prepared')
+    manager.execute('owner', 'codex', 'login', id)
+    assert.deepEqual(await phase(manager, 'owner', 'codex', id, 'failed'), { id, phase: 'failed', error: 'login-rejected' })
+  } finally {
+    manager.dispose()
+  }
+})
+
 test('cancelling a resumed Claude authorization clears the prompt and rejects stale codes', async () => {
   const manager = new AgentOnboarding(async () => prepared, () =>
     spawn(process.execPath, ['-e', `
