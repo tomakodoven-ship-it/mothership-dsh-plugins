@@ -258,6 +258,15 @@ try {
     }
   })
 
+  await check('rename accepts the current name of a file or directory', async () => {
+    for (const [path, name] of [['docs/note.md', 'note.md'], ['docs', 'docs']]) {
+      const response = await call('/rename', { method: 'POST', body: JSON.stringify({ path, name }), headers: json })
+      assert.equal(response.statusCode, 200)
+      assert.equal(response.json().path, path)
+    }
+    assert.equal(await readFile(join(root, 'docs', 'note.md'), 'utf8'), '# note')
+  })
+
   await check('rename changes one entry and refuses collisions', async () => {
     const response = await call('/rename', { method: 'POST', body: JSON.stringify({ path: 'new.txt', name: 'renamed.txt' }), headers: json })
     assert.equal(response.statusCode, 200)

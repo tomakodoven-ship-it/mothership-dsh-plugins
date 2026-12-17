@@ -577,6 +577,10 @@ export function apply(ctx, config) {
         invalidPath(res)
         return
       }
+      if (target === abs) {
+        sendJson(res, 200, { path: relative })
+        return
+      }
       if (await lstat(target).catch(() => undefined) !== undefined) {
         sendError(res, 409, 'exists', 'A file or folder with that name already exists.')
         return

@@ -181,6 +181,11 @@ window.__ModuleLoader__.load({
     /** Last `/`-separated segment. */
     const baseName = path => (path.includes('/') ? path.slice(path.lastIndexOf('/') + 1) : path)
 
+    const isUnchangedRename = ({ target, value }) => {
+      const original = baseName(target)
+      return value === original || value.trim() === original
+    }
+
     /** DOM id of one row, stable per name so the listbox can point at its active row. */
     const rowId = name => `wfp-row-${encodeURIComponent(name)}`
 
@@ -1045,14 +1050,12 @@ button.wfp-twisty:focus-visible{outline:2px solid var(--dsw-alias-brand-primary)
           // Enter and the blur it causes can both arrive before the first request
           // settles; the second one must not create or rename the same name twice.
           if (savingRef.current) return
-          savingRef.current = true
           const name = draft.value.trim()
-          if (name === '') {
-            // An empty name is a cancel, not a commit: release the guard too.
-            savingRef.current = false
+          if (name === '' || (draft.mode === 'rename' && isUnchangedRename(draft))) {
             setDraft(null)
             return
           }
+          savingRef.current = true
           beginWork()
           try {
             if (draft.mode === 'rename') {
@@ -1317,6 +1320,7 @@ button.wfp-twisty:focus-visible{outline:2px solid var(--dsw-alias-brand-primary)
         }
         const submitEdit = async () => {
           if (!editing || !editing.value.trim() || operation.current || busyRef.current) return
+          if (editing.kind === 'rename' && isUnchangedRename(editing)) return closeEdit()
           const captured = editing, token = ++editToken.current, name = captured.value.trim()
           operation.current = true; beginWork()
           try {
