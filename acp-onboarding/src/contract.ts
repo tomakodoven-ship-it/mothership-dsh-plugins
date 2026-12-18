@@ -155,3 +155,33 @@ export function invalidField({ mode, base, model, key }: ApiInput): InvalidField
   if (typeof model !== 'string' || !/^[\w][\w.:/+@-]{0,191}$/.test(model)) return 'model'
   if (typeof key !== 'string' || !/^[!-~]{1,4096}$/.test(key)) return 'key'
 }
+
+/** Owner-only metadata. Never put identities into shared settings or model labels. */
+export interface ConnectionInfo {
+  state: LoginState | 'saved' | 'verified' | 'missing' | 'timeout' | 'failed'
+  email?: string
+  plan?: string
+  source?: string
+  model?: string
+  error?: ApiFailure
+}
+
+export function connectionKind(agent: OnboardingAgent, id: string) {
+  if (!matchesConnection(agent, id)) return undefined
+  const ref = id.slice(connectionId(agent).length + 1)
+  return !ref ? 'cli' : ref.startsWith('account-') ? 'account' : ref.startsWith('gateway-') ? 'gateway' : 'api'
+}
+
+// Older profiles included the last four characters of a private reference.
+// Keep shared labels deterministic and never persist a CLI email as a name.
+export function connectionName(id: string, name: string, ids: readonly string[]) {
+  const agent = id.startsWith('codex-acp-') ? 'codex' : 'claude'
+  const kind = connectionKind(agent, id)
+  const prefix = ONBOARDING_AGENTS[agent] + ' · '
+  if (!kind || kind === 'cli' || !name.startsWith(prefix) || !name.endsWith(' · ' + id.slice(-4))) return name
+  const parts = name.slice(prefix.length).split(' · ')
+  if (kind === 'account' && !['官方账号', 'Account'].includes(parts[0]!)) return name
+  const provider = kind === 'account' ? (agent === 'codex' ? 'ChatGPT' : 'Claude') : parts[0]
+  const siblings = ids.filter(candidate => connectionKind(agent, candidate) === kind)
+  return prefix + provider + (siblings.length > 1 ? ' #' + (siblings.indexOf(id) + 1) : '')
+}

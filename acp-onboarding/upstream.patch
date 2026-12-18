@@ -7316,3 +7316,344 @@ diff --git a/src/client/coordinator/cross-backend-coordinator.ts b/src/client/co
            this.uncertainCreations.delete(ticket.key)
            return { sessionId: child }
          } catch (error) {
+diff --git a/src/client/data/controller.ts b/src/client/data/controller.ts
+index 3ab217c..1d44fa1 100644
+--- a/src/client/data/controller.ts
++++ b/src/client/data/controller.ts
+@@ -252,6 +252,11 @@ export class AcpPanelController {
+     return failure
+   }
+
++  async renameConnection(id: string, name: string) {
++    if (!this.scopeSnapshot.value?.agents[id] || !name.trim() || name.length > 60 || /[\x00-\x1f]/.test(name)) return this.refusedMessage()
++    return this.mutate([{ op: 'set', path: ['agents', id, 'name'], value: name.trim() }])
++  }
++
+   /**
+    * Remove one agent. The unset names its path, so a stale panel cannot delete
+    * a row it is not looking at beyond the revision fence.
+diff --git a/src/client/index.ts b/src/client/index.ts
+index 9c9a1f0..fd85a1e 100644
+--- a/src/client/index.ts
++++ b/src/client/index.ts
+@@ -1,4 +1,5 @@
+ /** Native browser integration for ACP sessions and activity. */
++import { connectionName } from '../onboarding/contract.ts'
+ import type { Context as ClientContext } from '@deepseek-ai/cordis'
+ import type {} from '@deepseek-ai/dsh-api-remotes/client'
+ import type {} from '@deepseek-ai/dsh-api-session-controller/client'
+@@ -379,7 +380,8 @@ async function registerUi(ctx: ClientContext): Promise<void> {
+     profileName: (provider: string) => {
+       const profiles = settingsScope.getSnapshot().value?.agents
+       const id = Object.keys(profiles ?? {}).find((candidate) => `acp-${candidate}` === provider)
+-      return id === undefined ? undefined : profiles?.[id]?.name
++      if (!profiles || !id || !profiles[id]) return undefined
++      return connectionName(id, profiles[id].name, Object.keys(profiles))
+     },
+   }
+
+@@ -411,6 +413,8 @@ async function registerUi(ctx: ClientContext): Promise<void> {
+           language: ctx.locale.resolveText({ en: 'en', zh: 'zh' }) === 'zh' ? 'zh' as const : 'en' as const,
+           remote: acpRemote,
+           panel: panelController,
++          connectionPanel: panelWire,
++          translate: settingsT,
+           directory: scope.modelDirectories.directoryFor(sessionId).store,
+           offerSwitch: async (target: { provider: string; model: string }) => {
+             if (!managedRoutes.owns(target.provider)) await managedRoutes.refresh()
+diff --git a/src/client/ui/AccountUsageRow.ts b/src/client/ui/AccountUsageRow.ts
+index a38ea84..fb00d61 100644
+--- a/src/client/ui/AccountUsageRow.ts
++++ b/src/client/ui/AccountUsageRow.ts
+@@ -18,6 +18,7 @@ function localTime(epoch: number, locale: string): string {
+ function periodLabel(window: UsageWindow, primary: boolean, t: AcpTranslate): string {
+   if (window.minutes === 10080) return t('accountWeekly')
+   if (window.minutes === 1440) return t('accountDaily')
++  if (window.minutes && window.minutes % 1440 === 0) return t('accountDays', { days: window.minutes / 1440 })
+   if (window.minutes && window.minutes % 60 === 0) return t('accountHours', { hours: window.minutes / 60 })
+   if (window.minutes) return t('accountMinutes', { minutes: window.minutes })
+   return t(primary ? 'accountQuota' : 'accountOtherQuota')
+@@ -45,7 +46,7 @@ function creditBalance(credits: AcpAccountUsageView['credits'], t: AcpTranslate,
+ export function accountUsageSummary(view: AcpAccountUsageView, t: AcpTranslate, locale: string) {
+   const percent = new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 1 })
+   return {
+-    plan: view.plan,
++    plan: view.plan ? view.plan.charAt(0).toUpperCase() + view.plan.slice(1) : view.plan,
+     credits: creditBalance(view.credits, t, locale),
+     windows: view.windows.map((window) => ({
+       key: window.key,
+diff --git a/src/client/ui/AcpSection.ts b/src/client/ui/AcpSection.ts
+index 6ccd18b..a6d60db 100644
+--- a/src/client/ui/AcpSection.ts
++++ b/src/client/ui/AcpSection.ts
+@@ -1,6 +1,7 @@
+ /** Agent configuration and connection health on the DSH plugin detail page. */
+
+ import { createElement as h, useEffect, useRef, useState } from 'react'
++import { connectionName } from '../../onboarding/contract.ts'
+ import type { ReactNode } from 'react'
+ import {
+   Button,
+@@ -350,6 +351,7 @@ function AgentCard(props: {
+   onOpenAgent(id: string): void
+ }): ReactNode {
+   const { t, id, config, panel } = props
++  const displayName = connectionName(id, config.name, Object.keys(props.agents))
+   const [confirming, setConfirming] = useState(false)
+   const [deleting, setDeleting] = useState(false)
+   const [failure, setFailure] = useState<string | undefined>(undefined)
+@@ -410,7 +412,7 @@ function AgentCard(props: {
+       h(
+         'span',
+         { className: css.rowIdentity },
+-        h('span', { className: css.rowName }, config.name),
++        h('span', { className: css.rowName }, displayName),
+         h(
+           'span',
+           { role: 'status' },
+@@ -486,7 +488,7 @@ function AgentCard(props: {
+     children.push(h('p', { key: 'diagnostic', className: css.error, role: 'alert' }, diagnostic))
+   }
+   if (state === 'auth-required') {
+-    const hint = agentLoginHint(id, config)
++    const hint = /^(codex|claude|antigravity)-acp(?:-|$)/.test(id) ? undefined : agentLoginHint(id, config)
+     children.push(
+       h(
+         'p',
+@@ -504,7 +506,7 @@ function AgentCard(props: {
+       h(
+         'div',
+         { key: 'delete', className: css.deleteBlock },
+-        h('p', { className: css.deleteText }, t('removeConfirm', { name: config.name })),
++        h('p', { className: css.deleteText }, t(/^(codex|claude)-acp-account-/.test(id) ? 'removeAccount' : /^(codex|claude)-acp-(api|gateway)-/.test(id) ? 'removeConfirm' : 'removeDefault', { name: displayName })),
+         // 预告：计数 > 0 时明示后果——这些会话将显示 backend-unavailable，
+         // 不会静默改用其他 profile（countBoundSessions 不可得不渲染本行，不冒充 0）
+         boundCount === undefined || boundCount === 0
+diff --git a/src/client/ui/CrossBackendModal.ts b/src/client/ui/CrossBackendModal.ts
+index f2942ac..a0c0877 100644
+--- a/src/client/ui/CrossBackendModal.ts
++++ b/src/client/ui/CrossBackendModal.ts
+@@ -111,6 +111,10 @@ export function CrossBackendModal({
+   if (pending === null) return null
+   const source = pending.ticket.sourceSelection
+   const target = pending.ticket.targetSelection
++  const sameAgent = source && source.provider !== target.provider &&
++    ['acp-codex-acp', 'acp-claude-acp'].some(base => [source.provider, target.provider].every(id => id === base || id.startsWith(base + '-')))
++  const changeKey = [source?.provider, target.provider].some(id => /-(api|gateway)-/.test(id ?? ''))
++    ? 'switchGatewayTitle' : 'switchAccountTitle'
+   const modelSwitch = pending.reason === 'model-switch'
+   const canHandoff = pending.canHandoff === true && pending.failure === null
+   const targetName = crossBackendSelectionLabel(target, catalog, profileName(target.provider), t)
+@@ -154,7 +158,7 @@ export function CrossBackendModal({
+       onClose: () => {
+         void coordinator.cancel()
+       },
+-      title: t(modelSwitch ? 'crossBackendModelSwitchTitle' : 'crossBackendTitle'),
++      title: t(modelSwitch ? 'crossBackendModelSwitchTitle' : sameAgent ? changeKey : 'crossBackendTitle'),
+       description,
+       closeLabel: t(modelSwitch ? 'crossBackendKeepModel' : 'crossBackendCancel'),
+       backdropBlur: false,
+diff --git a/src/client/ui/locales.ts b/src/client/ui/locales.ts
+index cd6ed96..5bd6537 100644
+--- a/src/client/ui/locales.ts
++++ b/src/client/ui/locales.ts
+@@ -175,7 +175,7 @@ const zh = {
+   accountWebsiteChina: '用量指南（中国站）',
+   accountWebsiteInternational: '用量指南（国际站）',
+   accountSignIn: 'Agent CLI 未检测到已登录的账户',
+-  accountNotProvided: '当前模型未提供套餐信息',
++  accountNotProvided: '当前连接未提供套餐信息',
+   accountMacTerminal: '当前工作台不支持查询 Antigravity 额度。',
+   accountPlan: '套餐',
+   accountCredits: '剩余点数',
+@@ -187,6 +187,7 @@ const zh = {
+   accountBucketWindow: '{bucket} · {duration}',
+   accountWeekly: '每周',
+   accountDaily: '每日',
++  accountDays: '{days} 天',
+   accountHours: '{hours} 小时',
+   accountMinutes: '{minutes} 分钟',
+   accountRemaining: '剩余 {percent}',
+@@ -202,7 +203,7 @@ const zh = {
+   agentRetired: 'Kimi 已停止支持。你可以删除此配置，聊天记录会保留。',
+   stateAgentRetired: '支持已移除',
+   probeNotInstalled: '无法启动命令「{command}」；请检查是否已安装，以及可执行命令和参数是否正确。{reference}',
+-  probeAuthRequired: 'Agent 尚未登录；请先在终端完成登录，再重新检查。{reference}',
++  probeAuthRequired: '需要重新授权。请从会话工具栏打开「管理连接」，选择账号或更新 API 配置。{reference}',
+   probeResourceExhausted: 'Agent 的资源或使用配额已耗尽；请查看 Agent 的用量限制后再继续。{reference}',
+   probeTimeout: 'Agent 未在限时内完成检查；请确认命令可正常启动后重试。{reference}',
+   probeCrash: 'Agent 在 ACP 检查期间意外退出；请检查 Agent 自身日志后重试。{reference}',
+@@ -212,7 +213,7 @@ const zh = {
+   actionDeleteFailed: '删除失败，请重试。{reference}',
+   loginInstruction: '请在运行 Agent 的主机终端登录：{hint}',
+   loginSetupInstruction: '如需登录，请在运行 Agent 的主机终端执行：{hint}',
+-  loginGenericInstruction: '登录或 API 配置请按 Agent 官方说明，在运行 Agent 的主机上完成',
++  loginGenericInstruction: '在会话工具栏的「管理连接」中添加账号、配置 API 或沿用工作台 CLI。',
+   auditSummaryRestoreReused: '继续使用当前 Agent 连接',
+   auditSummaryRestoreResumed: '已恢复 Agent 会话（resume）',
+   auditSummaryRestoreLoaded: '已加载 Agent 会话，回放仅用于诊断',
+@@ -226,9 +227,9 @@ const zh = {
+   catalogManualCommand: '请在运行 Agent 的主机安装对应平台的程序，并填写命令路径',
+   edit: '编辑',
+   remove: '删除',
+-  removeConfirm: '删除 Agent「{name}」？此操作会移除模型菜单中的连接并清除该连接单独保存的 API 密钥。',
++  removeConfirm: '移除「{name}」并清除该连接保存的 API 密钥？',
+   removeConfirmBound:
+-    '{count} 个既有会话正在使用此 Agent 配置；删除后这些会话将无法使用该 Agent，也不会自动改用其他 Agent',
++    '{count} 个会话正在使用此连接。移除后对话保留，需另选连接才能继续。',
+   removing: '删除中…',
+   cancel: '取消',
+   save: '保存',
+@@ -522,6 +523,10 @@ const zh = {
+   handoffReload: '载入已保存的版本',
+   handoffSaveFailed: '草稿尚未保存，请保持此窗口打开。',
+   crossBackendNewModelSession: '用所选模型新建独立会话',
++  switchGatewayTitle: '切换 API 连接需新建会话',
++  switchAccountTitle: '切换账号需新建会话',
++  removeAccount: '移除「{name}」？仅移除工作台连接，保留官方登录和对话记录。',
++  removeDefault: '移除「{name}」？不会卸载 CLI 或退出工作台账号。',
+   crossBackendTitle: '切换 Agent 需要独立会话',
+   resendUnsentMessage: '重新发送未送达的消息',
+   resendUnsentFailed: '消息未能重新发送，请稍后再试。',
+@@ -739,6 +744,7 @@ const en: Record<AcpLocaleKey, string> = {
+   accountBucketWindow: '{bucket} · {duration}',
+   accountWeekly: 'Weekly',
+   accountDaily: 'Daily',
++  accountDays: '{days}-day',
+   accountHours: '{hours}-hour',
+   accountMinutes: '{minutes}-minute',
+   accountRemaining: '{percent} remaining',
+@@ -755,7 +761,7 @@ const en: Record<AcpLocaleKey, string> = {
+   stateAgentRetired: 'support removed',
+   probeNotInstalled:
+     'Cannot start "{command}". Check that it is installed and that its executable and arguments are correct.{reference}',
+-  probeAuthRequired: 'The Agent is not signed in. Complete login in your terminal, then re-check it.{reference}',
++  probeAuthRequired: 'Open Manage connections in the conversation toolbar and choose an account or update your API credentials.{reference}',
+   probeResourceExhausted:
+     'The Agent has exhausted an available resource or usage quota. Check its usage limits before continuing.{reference}',
+   probeTimeout: 'The Agent check timed out. Verify that the command starts, then retry.{reference}',
+@@ -767,7 +773,7 @@ const en: Record<AcpLocaleKey, string> = {
+   actionDeleteFailed: 'Deleting failed. Try again.{reference}',
+   loginInstruction: 'Sign in from a terminal on the machine running the Agent: {hint}',
+   loginSetupInstruction: 'If sign-in is required, run this in a terminal on the machine running the Agent: {hint}',
+-  loginGenericInstruction: 'For sign-in or API setup, follow the Agent’s instructions on the machine where it runs.',
++  loginGenericInstruction: 'Use Manage connections in the conversation toolbar to add an account, set up an API key or reuse the workbench CLI.',
+   auditSummaryRestoreReused: 'Continued on the active Agent connection',
+   auditSummaryRestoreResumed: 'Agent session resumed',
+   auditSummaryRestoreLoaded: 'Agent session loaded; replay kept for diagnostics',
+@@ -781,7 +787,11 @@ const en: Record<AcpLocaleKey, string> = {
+   catalogManualCommand: 'Install the executable for the machine running the Agent, then enter its command path.',
+   edit: 'Edit',
+   remove: 'Delete',
+-  removeConfirm: 'Delete Agent "{name}"? This removes the route and any API key saved specifically for it.',
++  switchGatewayTitle: 'Start a new session to switch API connections',
++  switchAccountTitle: 'Start a new session to switch accounts',
++  removeAccount: 'Remove “{name}”? Your sign-in and chat history will be retained.',
++  removeDefault: 'Remove “{name}”? The CLI and workbench sign-in will be retained.',
++  removeConfirm: 'Remove “{name}” and clear its saved API key?',
+   removeConfirmBound:
+     '{count} existing sessions use this Agent configuration. Deleting it makes that Agent unavailable to those sessions; they will not switch to another Agent automatically.',
+   removing: 'Deleting…',
+diff --git a/src/contract/account-usage.ts b/src/contract/account-usage.ts
+index baf9170..96134e4 100644
+--- a/src/contract/account-usage.ts
++++ b/src/contract/account-usage.ts
+@@ -1,4 +1,4 @@
+-import { CONNECTION_REF } from '../onboarding/contract.ts'
++import { CONNECTION_REF, connectionId, validReference } from '../onboarding/contract.ts'
+ import { effectiveRuntimeOf, retiredAgentReason, type AcpAgentConfig } from './agent-config.ts'
+
+ import type { AcpAccountProvider } from './remote.ts'
+@@ -17,7 +17,10 @@ export function accountUsageProvider(
+   platform?: string,
+   inherited?: Readonly<Record<string, string | undefined>>,
+ ): AcpAccountProvider | undefined {
+-  if (config.env[CONNECTION_REF] || config.env['MOTHERSHIP_CLI_PROVIDER'] || config.env['OPENAI_API_KEY'] || config.env['CODEX_API_KEY']) return undefined
++  const ref = config.env[CONNECTION_REF]
++  if (!ref && /^(codex|claude)-acp-(account|api|gateway)-/.test(id)) return undefined
++  if (ref && (!validReference(ref) || !ref.startsWith('account-') || config.runtime !== 'codex' || id !== connectionId('codex', ref))) return undefined
++  if (config.env['MOTHERSHIP_CLI_PROVIDER'] || config.env['OPENAI_API_KEY'] || config.env['CODEX_API_KEY']) return undefined
+   // A relative path belongs to the Agent's workspace. A settings-page query has no such cwd.
+   if (/[\\/]/.test(config.command) && !absolutePath(config.command, platform)) return undefined
+   if (retiredAgentReason(id, config)) return undefined
+diff --git a/src/contract/remote.ts b/src/contract/remote.ts
+index bf8143a..57e5c52 100644
+--- a/src/contract/remote.ts
++++ b/src/contract/remote.ts
+@@ -1,4 +1,4 @@
+-export type { LoginState, OnboardingAction, OnboardingProfile, OnboardingView } from '../onboarding/contract.ts'
++export type { ConnectionInfo, LoginState, OnboardingAction, OnboardingProfile, OnboardingView } from '../onboarding/contract.ts'
+
+ /**
+  * dshAcp Remote 边界的 wire contract：host 与 client 共享的收窄载荷
+diff --git a/src/remote/account/service.ts b/src/remote/account/service.ts
+index 03ba9f2..ef1f5a0 100644
+--- a/src/remote/account/service.ts
++++ b/src/remote/account/service.ts
+@@ -5,6 +5,8 @@ import {
+ } from '../../contract/account-usage.ts'
+ import { acpProbeConfigKey, acpRouteId, type AcpAgentConfig } from '../../contract/agent-config.ts'
+ import type { SubprocessSeamResolution } from '../../runtime/process/subprocess.ts'
++import { CONNECTION_REF } from '../../onboarding/contract.ts'
++import { connectionEnvironment } from '../../onboarding/connections.ts'
+ import { readAccountCli } from './cli.ts'
+ import { readAntigravityAccount } from './antigravity.ts'
+ import { hasAccountFields } from './fields.ts'
+@@ -105,6 +107,12 @@ export class AccountUsageService {
+     if (!this.subprocess.ok) return UNSUPPORTED
+     const signal = AbortSignal.any([lifetime, AbortSignal.timeout(provider === 'antigravity' ? 25_000 : 10_000)])
+     try {
++      if (profile.env[CONNECTION_REF]) {
++        // Only a validated account binding may use this seam. Never fall back to the host account.
++        const env = await connectionEnvironment(profile)
++        if (!env.CODEX_HOME || provider !== 'codex') return UNSUPPORTED
++        profile = { ...profile, env }
++      }
+       const fields =
+         provider === 'antigravity' && this.platform === 'darwin'
+           ? await readAntigravityAccount(this.subprocess.seam, profile, signal)
+diff --git a/src/remote/service.ts b/src/remote/service.ts
+index 0ea350b..08b1203 100644
+--- a/src/remote/service.ts
++++ b/src/remote/service.ts
+@@ -36,10 +36,10 @@
+
+ /// <reference types="node" />
+
+-import { forgetApiKey } from '../onboarding/connections.ts'
+-import { inspectLogin } from '../onboarding/install.ts'
++import { forgetApiKey, inspectSaved } from '../onboarding/connections.ts'
++import { inspectLogin, inspectDefault } from '../onboarding/install.ts'
+ import { CONNECTION_REF, ONBOARDING_CATALOG_IDS, isOnboardingAgent, matchesConnection, connectionId } from '../onboarding/contract.ts'
+-import type { LoginState, OnboardingAction, OnboardingView } from '../onboarding/contract.ts'
++import type { ConnectionInfo, LoginState, OnboardingAction, OnboardingView } from '../onboarding/contract.ts'
+ import { AgentOnboarding } from '../onboarding/host-onboarding.ts'
+ import os from 'node:os'
+ import type { AcpCreatedAgentSession } from '../contract/created-agent-session.ts'
+@@ -660,6 +660,26 @@ export class AcpRemoteService extends TypertRemoteService {
+     return status
+   }
+
++  @Remote({ resources: { session: (sessionId) => SessionId(sessionId) } })
++  async connectionDetails(sessionId: string, agent: string, profileId: string, test?: boolean): Promise<ConnectionInfo> {
++    const target = this.onboardingTarget(sessionId, agent)
++    if (!matchesConnection(target, profileId)) throw badRequest('Invalid Agent connection')
++    const profile = this.resolved.registry.agents().get(profileId)
++    const ref = profile?.env[CONNECTION_REF]
++    let result: ConnectionInfo
++    if (profileId === connectionId(target)) {
++      result = await inspectDefault(target)
++    } else {
++      if (!ref || profileId !== connectionId(target, ref) || !profile || profile.runtime !== target)
++        return { state: 'missing' }
++      result = await inspectSaved(profile, test === true)
++      if (this.resolved.registry.agents().get(profileId)?.env[CONNECTION_REF] !== ref) return { state: 'missing' }
++    }
++    this.onboardingTarget(sessionId, agent)
++    if (result.state === 'signed-out' || result.state === 'missing') this.accounts.invalidate(profileId)
++    return result
++  }
++
+   /** Read just the requested route using the adapter's config-keyed, bounded probe cache.
+    * A failed probe must not promote the model menu's retained, last-good list to a live connection. */
+   @Remote({ resources: { session: (sessionId) => SessionId(sessionId) } })

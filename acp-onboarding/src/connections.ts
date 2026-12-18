@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { CONNECTION_REF, invalidField, profileEnv, validReference } from './contract.ts'
-import type { ApiFailure, ApiInput, OnboardingAgent, OnboardingProfile } from './contract.ts'
-import { installRoot } from './install.ts'
+import type { ApiFailure, ApiInput, ConnectionInfo, OnboardingAgent, OnboardingProfile } from './contract.ts'
+import { inspectIdentity, installRoot } from './install.ts'
 
 type ApiAgent = Exclude<OnboardingAgent, 'antigravity'>
 type Api = ApiInput & { base: string }
@@ -149,24 +149,42 @@ interface Launch {
 
 // Resolve only at the two native ACP launch sites. The settings, terminal tools,
 // fingerprints, and browser never need the credential or the private CLI home.
+async function boundConnection(config: Launch, ref: string): Promise<SavedConnection> {
+  if (!validReference(ref)) throw Error()
+  const { agent, profile, api }: SavedConnection = JSON.parse(await readFile(join(directory(ref), 'connection.json'), 'utf8'))
+  const expected = profileEnv(profile)
+  if (profile.ref !== ref || agent !== config.runtime || profile.command !== config.command ||
+      JSON.stringify(config.args) !== JSON.stringify(profile.args) ||
+      Object.keys(expected).length !== Object.keys(config.env).length ||
+      Object.entries(expected).some(([key, value]) => config.env[key] !== value)) throw Error()
+  if (agent !== 'codex' && agent !== 'claude') throw Error()
+  if (api ? !ref.startsWith(api.mode + '-') || !api.key : !ref.startsWith('account-')) throw Error()
+  return { agent, profile, ...(api ? { api } : {}) }
+}
+
+export async function inspectSaved(config: Launch, test: boolean): Promise<ConnectionInfo> {
+  const ref = config.env[CONNECTION_REF]
+  if (!ref) return { state: 'missing' }
+  try {
+    const { agent, profile, api } = await boundConnection(config, ref)
+    if (!api) return await inspectIdentity(agent, profile, home(agent, ref))
+    const metadata = { source: new URL(api.base).host, model: api.model }
+    // Reading a picker never triggers billed requests.
+    if (!test) return { state: 'saved', ...metadata }
+    const error = await testApi(agent, api, AbortSignal.timeout(31000))
+    return error ? { state: 'failed', error, ...metadata } : { state: 'verified', ...metadata }
+  } catch { return { state: 'missing' } }
+}
+
 export async function connectionEnvironment(config: Launch): Promise<Record<string, string>> {
   const ref = config.env[CONNECTION_REF]
   if (ref === undefined) return { ...config.env }
   try {
-    if (!validReference(ref)) throw Error()
-    const { agent, profile, api }: SavedConnection = JSON.parse(await readFile(join(directory(ref), 'connection.json'), 'utf8'))
+    const { agent, profile, api } = await boundConnection(config, ref)
     const expected = profileEnv(profile)
-    if (profile.ref !== ref || agent !== config.runtime || profile.command !== config.command ||
-        JSON.stringify(config.args) !== JSON.stringify(profile.args) ||
-        Object.keys(expected).length !== Object.keys(config.env).length ||
-        Object.entries(expected).some(([key, value]) => config.env[key] !== value)) throw Error()
     const env = { ...expected, ...home(agent, ref) }
     delete env[CONNECTION_REF]
-    if (!api) {
-      if (!ref.startsWith('account-')) throw Error()
-      return env
-    }
-    if (!ref.startsWith(api.mode + '-') || !api.key) throw Error()
+    if (!api) return env
     if (agent === 'codex') return {
       ...env, MODEL_PROVIDER: 'mothership', MOTHERSHIP_PROVIDER_KEY: api.key,
       DEFAULT_AUTH_REQUEST: '', OPENAI_API_KEY: '', CODEX_API_KEY: '',

@@ -10,7 +10,7 @@ import {
   Menu,
   Modal,
 } from '@deepseek-ai/dsh-client-ui-primitives'
-import { canReuse, connectionId, matchesConnection, LoginChecks, selectionState, profileEnv, ONBOARDING_AGENTS, ONBOARDING_CATALOG_IDS, isOnboardingAgent } from '../../onboarding/contract.ts'
+import { canReuse, connectionName, connectionId, matchesConnection, LoginChecks, selectionState, profileEnv, ONBOARDING_AGENTS, ONBOARDING_CATALOG_IDS, isOnboardingAgent } from '../../onboarding/contract.ts'
 import type { ApiFailure, LoginState, OnboardingAction, OnboardingAgent, OnboardingView } from '../../onboarding/contract.ts'
 import type { ModelDirectoryState } from '@deepseek-ai/dsh-client-ui-model-selection/client'
 import type { HostObservable, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
@@ -18,6 +18,7 @@ import type { AcpRemoteLike } from '../data/acp-remote.ts'
 import type { AcpPanelController, SettingsScopeLike } from '../data/controller.ts'
 import { draftFromCatalogEntry } from '../data/logic.ts'
 
+import type { AcpSectionWire, AcpTranslate } from './AcpSection.ts'
 import { selectedAgentProvider } from './composer-provider.ts'
 import { AgentMark, Authorization, ConnectionChoices, Progress } from './connection-ui.ts'
 import css from './MothershipOnboarding.module.css'
@@ -39,7 +40,7 @@ const copy = {
     switching: '正在切换会话模型…',
     unconfirmed: '会话还未确认切换，请稍后重试。',
     currentReady: '当前会话正在使用',
-    current: '当前使用', reconnect: '需重新连接',
+    current: '当前选择', reconnect: '需重新连接',
     pending: '待授权',
     resume: '继续授权',
     connecting: '连接中',
@@ -94,7 +95,7 @@ const copy = {
     switching: 'Switching the conversation model…',
     unconfirmed: 'The switch hasn’t been confirmed. Try again shortly.',
     currentReady: 'Already using',
-    current: 'In use', reconnect: 'Reconnect',
+    current: 'Selected', reconnect: 'Reconnect',
     pending: 'Sign in',
     resume: 'Continue',
     connecting: 'Connecting',
@@ -158,12 +159,14 @@ interface Props {
   sessionId: string
   language: keyof typeof copy
   remote: AcpRemoteLike
+  connectionPanel: AcpSectionWire
+  translate: AcpTranslate
   panel: AcpPanelController
   offerSwitch: (target: { provider: string; model: string }) => Promise<boolean>
   settings: SettingsScopeLike
 }
 
-type Setup = { agent: OnboardingAgent; view?: OnboardingView; manage?: boolean; profileId?: string; verified?: true }
+type Setup = { agent: OnboardingAgent; view?: OnboardingView; manage?: boolean; notice?: string; profileId?: string; verified?: true }
 type ConnectionAction = (setup: Setup) => Promise<void>
 
 export function AgentOnboarding({
@@ -184,7 +187,7 @@ export function AgentOnboarding({
 }
 
 function AgentConnection({
-  sessionId, language, remote, panel, settings, hasHistory, offerSwitch, current,
+  sessionId, language, remote, panel, connectionPanel, translate, settings, hasHistory, offerSwitch, current,
 }: Props & { hasHistory: boolean; current: string | undefined }) {
   // Keep the scope methods bound and observe a stable primitive even when a
   // host materializes a fresh settings object on every getSnapshot call.
@@ -193,6 +196,11 @@ function AgentConnection({
     return snapshot.status + ':' + snapshot.revision
   })
   const profiles = () => settings.getSnapshot().value?.agents ?? {}
+  const displayName = (id: string) => {
+    const entries = profiles()
+    const name = entries[id]?.name
+    return name && connectionName(id, name, Object.keys(entries))
+  }
   const selection = selectionState(current, settings.getSnapshot())
   const currentAgent = agents.find(agent => current && matchesConnection(agent, current))
   const privateProfiles = (agent: OnboardingAgent) => Object.entries(profiles())
@@ -226,7 +234,13 @@ function AgentConnection({
     const response = await remote.onboardAgent(sessionId, agent, action, id, value)
     if (!response.ok)
       throw new ConnectionError(response.error.code === 'dsh-acp/user-rejected' ? labels.denied : labels.requestFailed)
-    if (response.value === null && id && action !== 'code') return { id, phase: 'expired' } as const
+    if (response.value === null && id) {
+      if (action === 'api' || action === 'login') {
+        const status = await remote.onboardAgent(sessionId, agent, 'status', id)
+        if (status.ok && status.value?.phase === 'prepared') throw new ConnectionError(labels.concurrent)
+      }
+      return { id, phase: 'expired' } as const
+    }
     if (response.value === null)
       throw new ConnectionError(action === 'prepare' ? labels.concurrent : labels.requestFailed)
     return response.value
@@ -258,6 +272,20 @@ function AgentConnection({
     setLogins(previous => ({ ...previous, [preparingAgent]: state }))
   }, [preparingAgent, view])
 
+  useEffect(() => {
+    if (!setup || view?.phase !== 'prepared' || !view.expiresAt || working) return
+    const expire = () => {
+      if (Date.now() < view.expiresAt!) return
+      setSetup({ agent: setup.agent, view: { id: view.id, phase: 'expired' } })
+    }
+    const timer = setTimeout(expire, Math.max(0, view.expiresAt - Date.now()) + 30)
+    document.addEventListener('visibilitychange', expire)
+    return () => {
+      clearTimeout(timer)
+      document.removeEventListener('visibilitychange', expire)
+    }
+  }, [setup, view, working])
+
   const picking = open && !setup
   const showingSetup = open && !!setup
   useEffect(() => {
@@ -275,7 +303,7 @@ function AgentConnection({
   useEffect(() => {
     if (!switching) return
     if (current === switching && selection === 'selected') {
-      setSelected(labels.selected + ' ' + (profiles()[switching]?.name ?? name))
+      setSelected(labels.selected + ' ' + (displayName(switching) ?? name))
       setSwitching(undefined)
       setSetup(undefined)
       setOpen(false)
@@ -291,13 +319,18 @@ function AgentConnection({
   async function useAgent(target: Setup) {
     const { agent } = target
     const profileId = target.profileId ?? connectionId(agent)
+    setSetup({ agent, profileId })
     const responseModel = await remote.onboardingModel(sessionId, agent, profileId)
     if (!responseModel.ok) throw new ConnectionError(labels.requestFailed)
     const model = responseModel.value
     if (!model) {
       const ready = await remote.health({ recheck: true, agentId: profileId })
       const status = ready.ok && ready.value.providers.find(row => row.id === profileId)?.state
-      if (status === 'auth-required') return manage({ agent })
+      if (status === 'auth-required') {
+        return manage({ agent, notice: language === 'zh'
+          ? '所选连接需要授权。请重新登录或选择其他连接。'
+          : 'This connection needs authorization. Sign in again or choose another connection.' })
+      }
       if (status === 'ready') {
         const retry = await remote.onboardingModel(sessionId, agent, profileId)
         if (retry.ok && retry.value) return switchTo(agent, profileId, retry.value)
@@ -310,7 +343,7 @@ function AgentConnection({
   async function switchTo(agent: OnboardingAgent, profileId: string, model: string) {
     const provider = 'acp-' + profileId
     if (current === profileId) {
-      setSelected(labels.currentReady + ' ' + (profiles()[profileId]?.name ?? ONBOARDING_AGENTS[agent]))
+      setSelected(labels.currentReady + ' ' + (displayName(profileId) ?? ONBOARDING_AGENTS[agent]))
       setSetup(undefined)
       setOpen(false)
       return
@@ -330,10 +363,11 @@ function AgentConnection({
     setSwitching(profileId)
   }
 
-  async function manage({ agent }: Setup) {
-    setSetup({ agent, manage: true })
+  async function manage({ agent, notice }: Setup) {
+    const target = { agent, manage: true, ...(notice ? { notice } : {}) }
+    setSetup(target)
     checks.current.delete(agent)
-    setSetup({ agent, manage: true, view: await request(agent, 'prepare') })
+    setSetup({ ...target, view: await request(agent, 'prepare') })
   }
 
   async function begin({ agent }: Setup) {
@@ -378,8 +412,12 @@ function AgentConnection({
     if (!profiles()[profileId]) {
       const draft = draftFromCatalogEntry(ONBOARDING_CATALOG_IDS[agent])
       if (!draft) throw new ConnectionError(labels.configureFailed)
-      const suffix = profile.ref ? ' · ' + (profile.source ?? (language === 'zh' ? '官方账号' : 'Account')) +
-        (profile.model ? ' · ' + profile.model : '') + ' · ' + profile.ref.slice(-4) : ''
+      const provider = profile.source ?? (agent === 'codex' ? 'ChatGPT' : 'Claude')
+      const used = new Set(Object.keys(profiles()).map(displayName))
+      const prefix = ONBOARDING_AGENTS[agent] + ' · ' + provider
+      let label = prefix
+      for (let n = 2; used.has(label); n++) label = prefix + ' (' + n + ')'
+      const suffix = profile.ref ? label.slice(ONBOARDING_AGENTS[agent].length) : ''
       const failure = await panel.saveAgent(undefined, {
         ...draft, id: profileId, name: ONBOARDING_AGENTS[agent] + suffix,
         command: profile.command, argsText: profile.args.join('\n'),
@@ -458,7 +496,7 @@ function AgentConnection({
 
   const cancelled = view?.phase === 'cancelled'
   const failed = !!error || view?.phase === 'expired' || view?.phase === 'failed'
-  const step = setup?.verified || view?.phase === 'configured' || view?.phase === 'logged-in' ? 2
+  const step = setup?.profileId || setup?.verified || view?.phase === 'configured' || view?.phase === 'logged-in' ? 2
     : choosing || view?.phase === 'testing' || needsAuth || view?.phase === 'starting-login' || view?.phase === 'verifying' || view?.error?.startsWith('login-') ||
       view?.error === 'auth-check-failed' || view?.phase === 'expired' ? 1 : 0
   const apiError = view?.error && Object.hasOwn(apiErrors, view.error) ? apiErrors[view.error as ApiFailure][language === 'zh' ? 0 : 1] : ''
@@ -481,6 +519,8 @@ function AgentConnection({
     adapter: labels.adapter, cli: labels.cli, verify: labels.verifyFiles,
     download: labels.download + ' · ' + download, check: labels.credentials,
   }[progress.stage] : labels.install
+  const failedSwitch = failed && setup?.profileId
+  const titleFailure = failedSwitch ? (language === 'zh' ? '会话未切换' : 'Session not switched') : labels.retryTitle
   const status = view?.phase === 'testing' ? labels.testing : (switching || setup?.verified) ? labels.switching : view?.phase === 'starting-login' ? labels.startLogin
     : view?.phase === 'verifying' ? labels.verify
     : view?.phase === 'installing' ? installing : labels.check
@@ -538,16 +578,29 @@ function AgentConnection({
       key: view.id,
       agent: setup.agent, language, current, history: hasHistory, saved: privateProfiles(setup.agent),
       later: dismiss, login: view.profile?.loginState, busy: working, testing: view.phase === 'testing',
-      error: error || apiError,
-      recheck: () => {
-        checks.current.delete(setup.agent)
-        return readLogin(setup.agent)
+      error: error || apiError || setup.notice || '',
+      panel: connectionPanel, translate,
+      apiMessage: info => info.error ? apiErrors[info.error][language === 'zh' ? 0 : 1] : '',
+      rename: (id, name) => panel.renameConnection(id, name),
+      inspect: async (id, test) => {
+        const response = await remote.connectionDetails(sessionId, setup.agent, id, test)
+        if (!response.ok) return { state: 'unknown' }
+        const info = response.value
+        if (id === connectionId(setup.agent)) {
+          const state = info.state
+          const login: LoginState = state === 'signed-in' || state === 'signed-out' || state === 'provider' || state === 'not-installed'
+            ? state : 'unknown'
+          checks.current.remember(setup.agent, login)
+          setLogins(previous => ({ ...previous, [setup.agent]: login }))
+        }
+        return info
       },
       clearError: () => {
         setError('')
-        if (view.error) {
+        if (view.error || setup.notice) {
           const { error: _error, ...clean } = view
-          setSetup({ ...setup, view: clean })
+          const { notice: _notice, ...target } = setup
+          setSetup({ ...target, view: clean })
         }
       },
       cancelTest: () => run(setup, async ({ agent }) => {
@@ -577,9 +630,9 @@ function AgentConnection({
         : cancelled ? h(IconClockOutlineRegular, { size: 20 })
         : h('span', { className: css.spinner, 'aria-hidden': true }),
       h('div', null,
-        h('strong', null, failed ? labels.retryTitle : cancelled ? labels.cancelled : status),
+        h('strong', null, failed ? titleFailure : cancelled ? labels.cancelled : status),
         !cancelled && h('p', { className: css.hint },
-          failed ? message : view?.phase === 'installing' ? labels.workingHint
+          failed ? (failedSwitch && profiles()[failedSwitch] ? (language === 'zh' ? '连接已保存。' : 'Connection saved. ') : '') + message : view?.phase === 'installing' ? labels.workingHint
             : view?.phase === 'verifying' ? labels.verifyingHint : view?.phase === 'starting-login' ? labels.authHint : labels.checkHint))),
     needsAuth && error && h('p', { className: css.error, role: 'alert' }, error),
     pollingInterrupted && h('p', { className: css.caption, role: 'status' }, labels.polling),
@@ -594,7 +647,7 @@ function AgentConnection({
       ongoing ? h(Button, { variant: 'outline', onClick: dismiss }, labels.background)
         : !apiError && view?.error !== 'unsupported-host' && !view?.error?.startsWith('login-') && h(Button, {
           variant: 'primary', ...autoFocus, onClick: () => run(setup, recovery),
-        }, setup.verified ? labels.useAgent : labels.retry)))
+        }, setup.profileId ? labels.useAgent : labels.retry)))
 
   const entryIcon = failed ? IconWarningOutlineRegular
     : needsAuth ? IconClockOutlineRegular : IconLinkOutlineRegular

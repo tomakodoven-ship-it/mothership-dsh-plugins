@@ -211,3 +211,17 @@ test('a CLI exchange failure never marks the session connected or leaks vendor o
     } finally { manager.dispose() }
   }
 })
+
+test('a prepared connection picker expires and cannot start a stale authorization', async () => {
+  const manager = new AgentOnboarding(async () => ({
+    cli: 'codex', profile: { command: 'codex-acp', args: [], path: '/bin', loginState: 'signed-out' },
+  }), () => assert.fail('expired picker must not sign in'), 100)
+  try {
+    const { id } = manager.execute('session', 'codex', 'prepare')
+    const view = await phase(manager, 'session', 'codex', id, 'prepared')
+    assert.ok(view.expiresAt > Date.now())
+    await phase(manager, 'session', 'codex', id, 'expired')
+    assert.equal(manager.execute('session', 'codex', 'login', id), null)
+    assert.notEqual(manager.execute('session', 'codex', 'prepare').id, id)
+  } finally { manager.dispose() }
+})

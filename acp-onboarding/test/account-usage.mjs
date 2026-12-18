@@ -1,8 +1,15 @@
 // Run against the compiled, patched adapter inside scripts/build.mjs.
 import assert from 'node:assert/strict'
 import { PassThrough } from 'node:stream'
-import test from 'node:test'
-import { AccountUsageService } from './lib/remote/account/service.js'
+import test, { after } from 'node:test'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+const root = await mkdtemp(join(tmpdir(), 'acp-usage-'))
+Object.assign(process.env, { HOME: root, USERPROFILE: root, LOCALAPPDATA: root })
+after(() => rm(root, { recursive: true, force: true }))
+const { AccountUsageService } = await import('./lib/remote/account/service.js')
 
 function fixture({ stallFirst = false, agy = false, plan = 'plus', platform = 'linux' } = {}) {
   const profiles = new Map([['x', {
@@ -135,4 +142,31 @@ test('a private gateway must not show the terminal account plan or usage links',
   const env = { MOTHERSHIP_ACP_CONNECTION: 'gateway-' + '0'.repeat(32) }
   assert.equal(accountUsageProvider('codex-acp', { command: 'codex-acp', args: [], env, runtime: 'codex' }), undefined)
   assert.deepEqual(accountUsageLinks('claude-acp', { command: 'claude-agent-acp', args: [], env, runtime: 'claude' }), [])
+})
+
+test('private Codex quota uses its own CLI home and never falls back to the default', async () => {
+  const { createConnection, removeConnection } = await import('./lib/onboarding/connections.js')
+  const { profileEnv, connectionId, CONNECTION_REF } = await import('./lib/onboarding/contract.js')
+  const { service, calls, profiles } = fixture()
+  const { profile, env } = await createConnection('codex', {
+    command: 'codex-acp', args: [], path: '/bin',
+  }, new AbortController().signal)
+  const id = connectionId('codex', profile.ref)
+  const config = { name: 'Account', runtime: 'codex', command: profile.command, args: [], env: profileEnv(profile) }
+  try {
+    profiles.set(id, config)
+    assert.equal((await service.read(id, true)).status, 'ready')
+    assert.equal(calls[0].env.CODEX_HOME, env.CODEX_HOME)
+    const n = calls.length
+    for (const ref of [undefined, 'gateway-' + '1'.repeat(32), 'account-' + '2'.repeat(32)]) {
+      profiles.set(id, { ...config, env: ref ? { [CONNECTION_REF]: ref } : {} })
+      assert.equal((await service.read(id, true)).status, 'unsupported')
+    }
+    profiles.set(id, { ...config, env: { ...config.env, PATH: '/other' } })
+    assert.notEqual((await service.read(id, true)).status, 'ready')
+    assert.equal(calls.length, n)
+  } finally {
+    await service.close()
+    await removeConnection(profile.ref)
+  }
 })

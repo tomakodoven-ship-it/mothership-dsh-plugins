@@ -4,12 +4,13 @@ import { constants, createWriteStream } from 'node:fs'
 import { access, chmod, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, delimiter, dirname, extname, isAbsolute, join, win32 } from 'node:path'
+import { createInterface } from 'node:readline'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 import { getCACertificates } from 'node:tls'
 import { promisify } from 'node:util'
-import type { InstallProgress, LoginState, OnboardingAgent, OnboardingProfile } from './contract.ts'
+import type { ConnectionInfo, InstallProgress, LoginState, OnboardingAgent, OnboardingProfile } from './contract.ts'
 
 export class UnsupportedHost extends Error {}
 export class AuthCheckFailed extends Error {}
@@ -306,6 +307,10 @@ export function cliEnvironment(agent: OnboardingAgent) {
 
 /** Claude's ACP adapter can create a session before it has an authenticated provider. */
 export async function claudeLoggedIn(cli: string, profile: OnboardingProfile, signal: AbortSignal, env: NodeJS.ProcessEnv = cliEnvironment('claude')) {
+  return (await claudeIdentity(cli, profile, signal, env)).state === 'signed-in'
+}
+
+async function claudeIdentity(cli: string, profile: OnboardingProfile, signal: AbortSignal, env: NodeJS.ProcessEnv): Promise<ConnectionInfo> {
   let output: string
   try {
     const { stdout } = await commandOutput(cli, ['auth', 'status', '--json'], {
@@ -317,6 +322,7 @@ export async function claudeLoggedIn(cli: string, profile: OnboardingProfile, si
     output = stdout
   } catch (error) {
     signal.throwIfAborted()
+    if (error && typeof error === 'object' && 'killed' in error && error.killed) throw error
     if (!error || typeof error !== 'object' || !('stdout' in error) || typeof error.stdout !== 'string')
       throw new AuthCheckFailed()
     // The official CLI returns JSON and status 1 when it has no login.
@@ -325,9 +331,9 @@ export async function claudeLoggedIn(cli: string, profile: OnboardingProfile, si
   try {
     const state: unknown = JSON.parse(output)
     if (typeof state === 'object' && state !== null && 'loggedIn' in state && typeof state.loggedIn === 'boolean')
-      return state.loggedIn
+      return state.loggedIn ? { state: 'signed-in', ...publicEmail('email' in state ? state.email : undefined) } : { state: 'signed-out' }
   } catch {
-    // Only the status flag is surfaced across the plugin boundary.
+    // Do not pass raw CLI diagnostics through RPC.
   }
   throw new AuthCheckFailed()
 }
@@ -447,4 +453,85 @@ export async function installAgent(agent: OnboardingAgent, signal: AbortSignal, 
     profile.loginState = 'unknown'
   }
   return { cli, profile }
+}
+
+// This identity is shown only to the owner, never stored in the shared profile name.
+function publicEmail(value: unknown): { email?: string } {
+  return typeof value === 'string' && value.length <= 254 && /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(value)
+    ? { email: value } : {}
+}
+
+async function codexIdentity(cli: string, env: NodeJS.ProcessEnv, signal: AbortSignal): Promise<ConnectionInfo> {
+  const child = spawn(cli, ['app-server'], {
+    cwd: homedir(), env, signal, windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
+  })
+  child.on('error', () => {})
+  child.stdin.on('error', () => {})
+  const lines = createInterface({ input: child.stdout })
+  const send = (method: string, id?: number, params?: object) =>
+    child.stdin.write(JSON.stringify({ method, id, params }) + '\n')
+  try {
+    send('initialize', 1, { clientInfo: { name: 'dsh_acp_adapter', version: '1' } })
+    let bytes = 0
+    for await (const line of lines) {
+      bytes += line.length
+      if (bytes > 512 * 1024) break
+      if (!line.trim()) continue
+      const msg = JSON.parse(line)
+      if (msg.method) continue
+      if (msg.id === 1 && msg.result) {
+        send('initialized')
+        send('account/read', 2, { refreshToken: false })
+      }
+      if (msg.id !== 2) continue
+      const account = msg.result?.account
+      if (account === null) return { state: 'signed-out' }
+      if (account?.type === 'apiKey') return { state: 'provider' }
+      if (account?.type !== 'chatgpt') break
+      const plan = account.planType
+      return { state: 'signed-in', ...publicEmail(account.email),
+        ...(typeof plan === 'string' && /^[a-z0-9_-]{1,40}$/i.test(plan) && plan !== 'unknown' ? { plan } : {}) }
+    }
+    return { state: signal.aborted ? 'timeout' : 'unknown' }
+  } finally {
+    lines.close()
+    child.stdin.destroy()
+    if (child.exitCode === null) child.kill()
+  }
+}
+
+export async function inspectIdentity(agent: OnboardingAgent, profile: OnboardingProfile, isolated?: Record<string, string>): Promise<ConnectionInfo> {
+  const signal = AbortSignal.timeout(12000)
+  try {
+    const cli = agent === 'codex' ? profile.codexPath : agent === 'claude' ? profile.claudePath : profile.command
+    if (!cli || !await executable(cli)) return { state: 'not-installed' }
+    if (!isolated && agent === 'codex') {
+      const state = await cliState(agent, cli, profile, signal)
+      if (state !== 'signed-in') return { state }
+    }
+    const env = { ...cliEnvironment(agent), PATH: profile.path, ...isolated,
+      ...(profile.caFile ? { SSL_CERT_FILE: profile.caFile } : {}) }
+    if (agent === 'codex') return await codexIdentity(cli, env, signal)
+    if (agent === 'claude') return await claudeIdentity(cli, profile, signal, env)
+    const { stdout, stderr } = await commandOutput(cli, ['login', '--status'], {
+      cwd: homedir(), env, signal, windowsHide: true, maxBuffer: 64 * 1024,
+    })
+    return { state: 'signed-in', ...publicEmail((stdout + ' ' + stderr).match(/[\w.+-]+@[\w.-]+\.[A-Za-z]+/)?.[0]) }
+  } catch (error) {
+    if (signal.aborted || (error && typeof error === 'object' && 'killed' in error && error.killed)) return { state: 'timeout' }
+    const e = error as { code?: number; stdout?: string; stderr?: string }
+    if (e.code === 1 && /not (?:logged|signed) in/i.test([e.stdout, e.stderr].join(' '))) return { state: 'signed-out' }
+    return { state: 'unknown' }
+  }
+}
+
+export async function inspectDefault(agent: OnboardingAgent): Promise<ConnectionInfo> {
+  const signal = AbortSignal.timeout(12000)
+  try {
+    const cli = await existingComponent(agent === 'antigravity' ? 'agy' : agent, signal, true)
+    if (!cli) return { state: 'not-installed' }
+    const caFile = await certificateFile()
+    return await inspectIdentity(agent, { command: cli, path: [dirname(cli), hostPath].join(delimiter), args: [],
+      ...(caFile ? { caFile } : {}), ...(agent === 'codex' ? { codexPath: cli } : { claudePath: cli }) })
+  } catch { return { state: signal.aborted ? 'timeout' : 'unknown' } }
 }

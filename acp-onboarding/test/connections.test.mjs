@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { setTimeout as wait } from 'node:timers/promises'
-import { connectionId, matchesConnection, LoginChecks, selectionState, profileEnv, canReuse } from '../src/contract.ts'
+import { connectionName, connectionId, matchesConnection, LoginChecks, selectionState, profileEnv, canReuse } from '../src/contract.ts'
 
 test('removed historical connection stays disconnected even with another saved account for the same CLI', () => {
   const id = connectionId('codex', 'gateway-' + '1'.repeat(32))
@@ -41,7 +41,7 @@ test('install replaces stale missing CLI checks even when an earlier inspection 
 
 const root = await mkdtemp(join(tmpdir(), 'acp-connections-'))
 Object.assign(process.env, { HOME: root, LOCALAPPDATA: root, USERPROFILE: root })
-const { createConnection, connectionEnvironment, forgetApiKey, removeConnection } = await import('../src/connections.ts')
+const { createConnection, connectionEnvironment, inspectSaved, forgetApiKey, removeConnection } = await import('../src/connections.ts')
 const { installRoot } = await import('../src/install.ts')
 const { AgentOnboarding } = await import('../src/host-onboarding.ts')
 const profile = { command: '/bin/test-acp', args: [], path: '/bin', loginState: 'signed-out' }
@@ -148,12 +148,16 @@ test('preparation, API verification and cancellation are owned by a single sessi
     const { id } = manager.execute('a', 'codex', 'prepare')
     await wait(1)
     assert.equal(manager.execute('a', 'codex', 'status', id).phase, 'prepared')
-    assert.equal(manager.execute('b', 'codex', 'prepare'), null)
+    const second = manager.execute('b', 'codex', 'prepare')
+    assert.notEqual(second.id, id)
+    await wait(5)
+    assert.equal(manager.execute('b', 'codex', 'status', second.id).phase, 'prepared')
     const data = JSON.stringify({ ...input, base: base + '/stall' })
     assert.equal(manager.execute('b', 'codex', 'api', id, data), null)
     assert.equal(manager.execute('a', 'codex', 'api', id, data).phase, 'testing')
     assert.equal(manager.execute('a', 'codex', 'api', id, data), null)
-    assert.equal(manager.execute('b', 'codex', 'prepare'), null)
+    assert.equal(manager.execute('b', 'codex', 'api', second.id, data), null)
+    assert.equal(manager.execute('c', 'codex', 'prepare'), null)
     manager.execute('a', 'codex', 'cancel', id)
     await wait(100)
     assert.deepEqual(manager.execute('a', 'codex', 'status', id), { id, phase: 'cancelled' })
@@ -246,9 +250,32 @@ test('a rejected key can be corrected on the same prepared CLI without a second 
       assert(!JSON.stringify(view).includes(input.key))
       if (phase === 'prepared') {
         assert.equal(view.error, 'invalid-key')
-        assert.equal(manager.execute('other', 'codex', 'prepare'), null)
+        assert.equal(manager.execute('other', 'codex', 'status', id), null)
       } else await removeConnection(view.profile.ref)
     }
     assert.equal(installs, 1)
   } finally { manager.dispose() }
+})
+
+test('legacy connection names distinguish accounts without exposing opaque reference suffixes', () => {
+  const ids = ['1', '2'].map(x => connectionId('codex', 'account-' + x.repeat(32)))
+  assert.equal(connectionName(ids[0], 'Codex · 官方账号 · 1111', ids), 'Codex · ChatGPT #1')
+  assert.equal(connectionName(ids[1], 'Codex · Account · 2222', ids), 'Codex · ChatGPT #2')
+  assert.equal(connectionName(ids[0], 'Codex · Personal', ids), 'Codex · Personal')
+  assert.equal(connectionName(ids[1], 'Team', ids), 'Team')
+})
+
+test('viewing a saved API sends no message, explicit verification is scoped to the exact launch', async () => {
+  const { profile: saved } = await connect('codex')
+  const launch = { runtime: 'codex', command: saved.command, args: [], env: profileEnv(saved) }
+  const before = requests.length
+  const metadata = { source: new URL(base).host, model: input.model }
+  assert.deepEqual(await inspectSaved(launch, false), { state: 'saved', ...metadata })
+  assert.deepEqual(await inspectSaved({ ...launch, command: 'different' }, true), { state: 'missing' })
+  assert.equal(requests.length, before)
+  assert.deepEqual(await inspectSaved(launch, true), { state: 'verified', ...metadata })
+  assert.equal(requests.length, before + 1)
+  await forgetApiKey(saved.ref)
+  assert.deepEqual(await inspectSaved(launch, true), { state: 'missing' })
+  assert.equal(requests.length, before + 1)
 })

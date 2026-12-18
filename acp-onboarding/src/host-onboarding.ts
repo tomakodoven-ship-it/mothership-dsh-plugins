@@ -54,6 +54,7 @@ function launchVendorLogin(agent: OnboardingAgent, cli: string, profile: Onboard
 }
 
 interface Attempt {
+  agent: OnboardingAgent
   session: string
   controller: AbortController
   timer: ReturnType<typeof setTimeout>
@@ -75,7 +76,7 @@ function stop(child: ChildProcessWithoutNullStreams | undefined) {
 export class AgentOnboarding {
   registered?: (agent: OnboardingAgent, ref: string) => boolean
   onLoggedIn?: (agent: OnboardingAgent) => void
-  private readonly attempts = new Map<OnboardingAgent, Attempt>()
+  private readonly attempts = new Map<string, Attempt>()
 
   private readonly install: Install
   private readonly login: Login
@@ -98,16 +99,23 @@ export class AgentOnboarding {
   }
 
   execute(session: string, agent: OnboardingAgent, action: OnboardingAction, id?: string, code?: string) {
-    const attempt = this.attempts.get(agent)
+    const key = agent + '/' + session
+    const attempt = this.attempts.get(key)
+    // An idle picker is private to its session, not an exclusive lock on the CLI.
+    const busyElsewhere = () => [...this.attempts.values()].some(other =>
+      other.agent === agent && other !== attempt && (['installing', 'testing', 'starting-login', 'authorize', 'verifying'].includes(other.view.phase)
+        || (other.view.profile?.ref && !this.registered?.(agent, other.view.profile.ref))))
     if (action === 'prepare') {
       const ref = attempt?.view.profile?.ref
-      const unclaimed = ref && !this.registered?.(agent, ref)
-      if (attempt && (unclaimed || ['installing', 'prepared', 'testing', 'starting-login', 'authorize', 'verifying'].includes(attempt.view.phase)))
-        return attempt.session === session ? { ...attempt.view } : null
-      if (attempt) this.finish(attempt, 'cancelled')
+      if (attempt && ((ref && !this.registered?.(agent, ref)) ||
+          ['installing', 'prepared', 'testing', 'starting-login', 'authorize', 'verifying'].includes(attempt.view.phase)))
+        return { ...attempt.view }
+      if (busyElsewhere()) return null
+      if (attempt) clearTimeout(attempt.timer)
       return this.prepare(session, agent)
     }
-    if (!attempt || attempt.session !== session || attempt.view.id !== id) return null
+    if (!attempt || attempt.view.id !== id) return null
+    if ((action === 'login' || action === 'api') && busyElsewhere()) return null
     if (action === 'cancel') {
       const ref = attempt.view.profile?.ref
       if (ref && this.registered?.(agent, ref) === false) void forgetApiKey(ref)
@@ -130,26 +138,30 @@ export class AgentOnboarding {
   }
 
   acknowledge(agent: OnboardingAgent, ref: string) {
-    const attempt = this.attempts.get(agent)
-    if (attempt?.view.profile?.ref !== ref || !this.registered?.(agent, ref)) return
-    clearTimeout(attempt.timer)
-    this.attempts.delete(agent)
+    for (const [key, attempt] of this.attempts) {
+      if (attempt.agent !== agent || attempt.view.profile?.ref !== ref || !this.registered?.(agent, ref)) continue
+      clearTimeout(attempt.timer)
+      this.attempts.delete(key)
+    }
   }
 
   dispose() {
-    for (const attempt of this.attempts.values()) this.finish(attempt, 'cancelled')
+    for (const attempt of this.attempts.values()) {
+      this.finish(attempt, 'cancelled')
+      clearTimeout(attempt.timer)
+    }
     this.attempts.clear()
   }
 
   private prepare(session: string, agent: OnboardingAgent): OnboardingView {
     const controller = new AbortController()
     const attempt: Attempt = {
-      session, controller,
+      agent, session, controller,
       timer: setTimeout(() => this.finish(attempt, 'expired'), this.duration),
       view: { id: randomUUID(), phase: 'installing' },
     }
     attempt.timer.unref()
-    this.attempts.set(agent, attempt)
+    this.attempts.set(agent + '/' + session, attempt)
     void this.install(agent, controller.signal, progress => {
       if (controller.signal.aborted || attempt.view.phase !== 'installing') return
       // Extend the installation deadline only when the installer advances.
@@ -160,7 +172,8 @@ export class AgentOnboarding {
       ({ cli, profile }) => {
         if (controller.signal.aborted) return
         attempt.cli = cli
-        attempt.view = { id: attempt.view.id, phase: 'prepared', profile }
+        attempt.timer.refresh()
+        attempt.view = { id: attempt.view.id, phase: 'prepared', profile, expiresAt: Date.now() + this.duration }
       },
       (error: unknown) => {
         if (controller.signal.aborted) return
@@ -184,7 +197,8 @@ export class AgentOnboarding {
       if (typeof result === 'string') {
         if (data !== undefined && result !== 'storage') {
           // Keep the CLI and session lock. Retrying only tests the edited form.
-          attempt.view = { id: attempt.view.id, phase: 'prepared', profile: original, error: result }
+          attempt.timer.refresh()
+          attempt.view = { id: attempt.view.id, phase: 'prepared', profile: original, error: result, expiresAt: Date.now() + this.duration }
         } else this.finish(attempt, 'failed', result)
         return
       }
@@ -274,9 +288,8 @@ export class AgentOnboarding {
   private ready(agent: OnboardingAgent, attempt: Attempt, phase: 'configured' | 'logged-in', profile: OnboardingProfile) {
     this.finish(attempt, phase, undefined, profile)
     const ref = profile.ref
-    if (!ref) return
     attempt.timer = setTimeout(() => {
-      if (this.registered?.(agent, ref) === false) void forgetApiKey(ref)
+      if (ref && this.registered?.(agent, ref) === false) void forgetApiKey(ref)
       this.finish(attempt, 'expired')
     }, this.duration)
     attempt.timer.unref()
@@ -290,6 +303,13 @@ export class AgentOnboarding {
     delete attempt.pendingRef
     delete attempt.child
     delete attempt.cli
+    const key = attempt.agent + '/' + attempt.session
+    if (phase === 'expired' || phase === 'cancelled' || phase === 'failed') {
+      attempt.timer = setTimeout(() => {
+        if (this.attempts.get(key) === attempt) this.attempts.delete(key)
+      }, this.duration)
+      attempt.timer.unref()
+    }
     attempt.view = { id: attempt.view.id, phase, ...(profile ? { profile } : {}), ...(error ? { error } : {}) }
   }
 }
