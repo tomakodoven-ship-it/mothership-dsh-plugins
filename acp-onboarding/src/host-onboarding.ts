@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { createConnection, forgetApiKey, removeConnection } from './connections.ts'
 import { homedir } from 'node:os'
 import { AuthCheckFailed, claudeLoggedIn, installAgent, UnsupportedHost, vendorEnvironment } from './install.ts'
 import type { OnboardingAction, OnboardingAgent, OnboardingProfile, OnboardingView } from './contract.ts'
@@ -34,13 +35,13 @@ export function loginDetails(agent: OnboardingAgent, text: string) {
 }
 
 type Install = typeof installAgent
-type Login = (agent: OnboardingAgent, cli: string, profile: OnboardingProfile) => ChildProcessWithoutNullStreams
+type Login = (agent: OnboardingAgent, cli: string, profile: OnboardingProfile, env: NodeJS.ProcessEnv) => ChildProcessWithoutNullStreams
 
-function launchVendorLogin(agent: OnboardingAgent, cli: string, profile: OnboardingProfile) {
+function launchVendorLogin(agent: OnboardingAgent, cli: string, profile: OnboardingProfile, env: NodeJS.ProcessEnv) {
   return spawn(cli, VENDOR_LOGIN[agent], {
     cwd: homedir(),
     env: {
-      ...vendorEnvironment(),
+      ...env,
       PATH: profile.path,
       ...(profile.caFile === undefined ? {} : { SSL_CERT_FILE: profile.caFile }),
       ...(process.platform === 'win32' ? {} : { BROWSER: '/bin/false' }),
@@ -58,6 +59,7 @@ interface Attempt {
   timer: ReturnType<typeof setTimeout>
   child?: ChildProcessWithoutNullStreams
   cli?: string
+  pendingRef?: string
   view: OnboardingView
 }
 
@@ -71,12 +73,14 @@ function stop(child: ChildProcessWithoutNullStreams | undefined) {
 }
 
 export class AgentOnboarding {
+  registered?: (agent: OnboardingAgent, ref: string) => boolean
   onLoggedIn?: (agent: OnboardingAgent) => void
   private readonly attempts = new Map<OnboardingAgent, Attempt>()
 
   private readonly install: Install
   private readonly login: Login
   private readonly duration: number
+  private readonly connect: typeof createConnection
   private readonly checkClaude: typeof claudeLoggedIn
 
   constructor(
@@ -84,7 +88,9 @@ export class AgentOnboarding {
     login: Login = launchVendorLogin,
     duration = TIMEOUT,
     checkClaude: typeof claudeLoggedIn = claudeLoggedIn,
+    connect: typeof createConnection = createConnection,
   ) {
+    this.connect = connect
     this.install = install
     this.login = login
     this.duration = duration
@@ -94,14 +100,26 @@ export class AgentOnboarding {
   execute(session: string, agent: OnboardingAgent, action: OnboardingAction, id?: string, code?: string) {
     const attempt = this.attempts.get(agent)
     if (action === 'prepare') {
-      if (attempt && ['installing', 'starting-login', 'authorize', 'verifying'].includes(attempt.view.phase))
+      const ref = attempt?.view.profile?.ref
+      const unclaimed = ref && !this.registered?.(agent, ref)
+      if (attempt && (unclaimed || ['installing', 'prepared', 'testing', 'starting-login', 'authorize', 'verifying'].includes(attempt.view.phase)))
         return attempt.session === session ? { ...attempt.view } : null
       if (attempt) this.finish(attempt, 'cancelled')
       return this.prepare(session, agent)
     }
     if (!attempt || attempt.session !== session || attempt.view.id !== id) return null
-    if (action === 'cancel') this.finish(attempt, 'cancelled')
-    if (action === 'login' && attempt.view.phase === 'prepared') this.beginLogin(agent, attempt)
+    if (action === 'cancel') {
+      const ref = attempt.view.profile?.ref
+      if (ref && this.registered?.(agent, ref) === false) void forgetApiKey(ref)
+      this.finish(attempt, 'cancelled')
+    }
+    if (action === 'login' || action === 'api') {
+      if (attempt.view.phase !== 'prepared' || !attempt.view.profile || !attempt.cli) return null
+      if (action === 'api' && (!code || agent === 'antigravity')) return null
+      const { profile } = attempt.view
+      attempt.view = { id: attempt.view.id, phase: action === 'api' ? 'testing' : 'starting-login' }
+      void this.authenticate(agent, attempt, attempt.cli, profile, action === 'api' ? code : undefined)
+    }
     if (action === 'code') {
       if (attempt.view.phase !== 'authorize' || !attempt.view.acceptsCode || !attempt.child ||
           !code || code.length > 4096 || /[\x00-\x20\x7f]/.test(code)) return null
@@ -109,6 +127,13 @@ export class AgentOnboarding {
       attempt.child.stdin.end(code + '\n')
     }
     return { ...attempt.view }
+  }
+
+  acknowledge(agent: OnboardingAgent, ref: string) {
+    const attempt = this.attempts.get(agent)
+    if (attempt?.view.profile?.ref !== ref || !this.registered?.(agent, ref)) return
+    clearTimeout(attempt.timer)
+    this.attempts.delete(agent)
   }
 
   dispose() {
@@ -125,7 +150,13 @@ export class AgentOnboarding {
     }
     attempt.timer.unref()
     this.attempts.set(agent, attempt)
-    void this.install(agent, controller.signal).then(
+    void this.install(agent, controller.signal, progress => {
+      if (controller.signal.aborted || attempt.view.phase !== 'installing') return
+      // Extend the installation deadline only when the installer advances.
+      // Polling by itself must never keep a stalled or abandoned attempt alive.
+      attempt.timer.refresh()
+      attempt.view = { id: attempt.view.id, phase: 'installing', progress }
+    }).then(
       ({ cli, profile }) => {
         if (controller.signal.aborted) return
         attempt.cli = cli
@@ -141,9 +172,30 @@ export class AgentOnboarding {
     return { ...attempt.view }
   }
 
-  private beginLogin(agent: OnboardingAgent, attempt: Attempt) {
-    const { cli, view: { profile } } = attempt
-    if (!cli || !profile) return
+  private async authenticate(agent: OnboardingAgent, attempt: Attempt, cli: string, original: OnboardingProfile, data?: string) {
+    let profile = original
+    const env = vendorEnvironment()
+    if (agent !== 'antigravity') {
+      const result = await this.connect(agent, original, attempt.controller.signal, data).catch(() => 'storage' as const)
+      if (attempt.controller.signal.aborted) {
+        if (typeof result !== 'string') await removeConnection(result.profile.ref)
+        return
+      }
+      if (typeof result === 'string') {
+        if (data !== undefined && result !== 'storage') {
+          // Keep the CLI and session lock. Retrying only tests the edited form.
+          attempt.view = { id: attempt.view.id, phase: 'prepared', profile: original, error: result }
+        } else this.finish(attempt, 'failed', result)
+        return
+      }
+      profile = result.profile
+      Object.assign(env, result.env)
+      if (data !== undefined) {
+        this.ready(agent, attempt, 'configured', profile)
+        return
+      }
+      attempt.pendingRef = result.profile.ref
+    }
     clearTimeout(attempt.timer)
     const expiresAt = Date.now() + this.duration
     attempt.timer = setTimeout(() => this.finish(attempt, 'expired'), this.duration)
@@ -151,19 +203,22 @@ export class AgentOnboarding {
     attempt.view = { id: attempt.view.id, phase: 'starting-login' }
     let child: ChildProcessWithoutNullStreams
     try {
-      child = this.login(agent, cli, profile)
+      child = this.login(agent, cli, profile, env)
     } catch {
       this.finish(attempt, 'failed', 'login-failed')
       return
     }
     attempt.child = child
     // The process output may contain credentials. Extract only allowlisted values, never relay or log the raw text.
-    let url: string | undefined, deviceCode: string | undefined, acceptsCode = false, rejected = false
+    let url: string | undefined, deviceCode: string | undefined, acceptsCode = false
+    let rejected = false, network = false, invalidCode = false
     for (const stream of [child.stdout, child.stderr]) {
       let buffer = ''
       stream.setEncoding('utf8').on('data', (chunk: string) => {
         buffer = (buffer + chunk).slice(-16_384)
         rejected ||= /\b403\s+forbidden\b|\b(?:http|status(?: code)?)\s*[:=]?\s*403\b/i.test(buffer)
+        network ||= /\b(?:ETIMEDOUT|ECONNRESET|ENOTFOUND|ECONNREFUSED|EAI_AGAIN|timed out|timeout|deadline exceeded|no such host|network is unreachable|connection refused|TLS handshake failed)\b/i.test(buffer)
+        invalidCode ||= /\b(?:invalid_grant|expired_token|invalid authorization code|authorization code expired)\b/i.test(buffer)
         if (attempt.view.phase !== 'starting-login') return
         const details = loginDetails(agent, buffer)
         url ??= details.url
@@ -189,35 +244,52 @@ export class AgentOnboarding {
     child.once('close', (code) => {
       if (attempt.controller.signal.aborted) return
       if (code !== 0) {
-        this.finish(attempt, 'failed', rejected ? 'login-rejected' : 'login-failed')
+        const reason = rejected ? 'login-rejected' : invalidCode ? 'login-code' : network ? 'login-network'
+          : attempt.view.phase === 'verifying' ? 'login-exchange' : 'login-failed'
+        this.finish(attempt, 'failed', reason)
         return
       }
       if (agent !== 'claude') {
         this.onLoggedIn?.(agent)
-        this.finish(attempt, 'logged-in')
+        this.ready(agent, attempt, 'logged-in', profile)
         return
       }
       attempt.view = { id: attempt.view.id, phase: 'verifying' }
-      void this.confirmClaude(attempt, cli, profile)
+      void this.confirmClaude(agent, attempt, cli, profile, env)
     })
   }
 
-  private async confirmClaude(attempt: Attempt, cli: string, profile: OnboardingProfile) {
+  private async confirmClaude(agent: OnboardingAgent, attempt: Attempt, cli: string, profile: OnboardingProfile, env: NodeJS.ProcessEnv) {
     try {
-      const loggedIn = await this.checkClaude(cli, profile, attempt.controller.signal)
+      const loggedIn = await this.checkClaude(cli, profile, attempt.controller.signal, env)
       if (!attempt.controller.signal.aborted)
-        loggedIn ? this.finish(attempt, 'logged-in') : this.finish(attempt, 'failed', 'login-failed')
+        loggedIn ? this.ready(agent, attempt, 'logged-in', profile) : this.finish(attempt, 'failed', 'login-failed')
     } catch {
       if (!attempt.controller.signal.aborted) this.finish(attempt, 'failed', 'auth-check-failed')
     }
   }
 
-  private finish(attempt: Attempt, phase: OnboardingView['phase'], error?: OnboardingView['error']) {
+  // Retain the result over reloads until the settings write is visible.
+  // An abandoned result must not leave a private key on disk indefinitely.
+  private ready(agent: OnboardingAgent, attempt: Attempt, phase: 'configured' | 'logged-in', profile: OnboardingProfile) {
+    this.finish(attempt, phase, undefined, profile)
+    const ref = profile.ref
+    if (!ref) return
+    attempt.timer = setTimeout(() => {
+      if (this.registered?.(agent, ref) === false) void forgetApiKey(ref)
+      this.finish(attempt, 'expired')
+    }, this.duration)
+    attempt.timer.unref()
+  }
+
+  private finish(attempt: Attempt, phase: OnboardingView['phase'], error?: OnboardingView['error'], profile?: OnboardingProfile) {
     clearTimeout(attempt.timer)
     attempt.controller.abort()
     stop(attempt.child)
+    if (attempt.pendingRef && phase !== 'logged-in') void removeConnection(attempt.pendingRef)
+    delete attempt.pendingRef
     delete attempt.child
     delete attempt.cli
-    attempt.view = { id: attempt.view.id, phase, ...(error ? { error } : {}) }
+    attempt.view = { id: attempt.view.id, phase, ...(profile ? { profile } : {}), ...(error ? { error } : {}) }
   }
 }

@@ -35,7 +35,7 @@ try {
   run('git', ['apply', join(root, 'upstream.patch')])
 
   mkdirSync(join(stage, 'src/onboarding'), { recursive: true })
-  for (const name of ['contract.ts', 'install.ts', 'host-onboarding.ts']) copy('src/' + name, 'src/onboarding/' + name)
+  for (const name of ['contract.ts', 'install.ts', 'connections.ts', 'host-onboarding.ts']) copy('src/' + name, 'src/onboarding/' + name)
   // Embed the three product icons so opening the picker never contacts an external site.
   const icons = Object.fromEntries(Object.keys(ONBOARDING_AGENTS).map(agent => {
     const png = readFileSync(join(root, 'assets', agent + '.png'))

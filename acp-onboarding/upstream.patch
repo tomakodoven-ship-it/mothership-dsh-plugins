@@ -502,10 +502,15 @@ diff --git a/src/client/data/controller.ts b/src/client/data/controller.ts
 
    /**
 diff --git a/src/client/data/logic.ts b/src/client/data/logic.ts
-index 1fc64e9..3b3c010 100644
+index 1fc64e9..7aa1ea4 100644
 --- a/src/client/data/logic.ts
 +++ b/src/client/data/logic.ts
-@@ -8,8 +8,6 @@
+@@ -1,3 +1,4 @@
++import { CONNECTION_REF, validReference } from '../../onboarding/contract.ts'
+ /**
+  * Pure settings-panel validation and defensive Remote payload decoding.
+  *
+@@ -8,8 +9,6 @@
   */
 
  import { antigravityCliLoginHint, catalogEntryOf } from './catalog.ts'
@@ -514,7 +519,7 @@ index 1fc64e9..3b3c010 100644
 
  // Shared profile shape and runtime binding rules; no imports of host implementations.
 
-@@ -25,8 +23,6 @@ export type { AcpAgentConfigState } from '../../contract/remote.ts'
+@@ -25,8 +24,6 @@ export type { AcpAgentConfigState } from '../../contract/remote.ts'
  export interface AcpSettings {
    agents: Record<string, AcpAgentConfig>
    /** Default policy snapshotted by newly initialized ACP sessions. */
@@ -523,6 +528,22 @@ index 1fc64e9..3b3c010 100644
  }
 
  /** Env var name: POSIX shell identifier. */
+@@ -273,12 +270,11 @@ export function validateAgentDraft(
+     const key: DraftErrorKey = parsedEnv.failure.reason === 'key' ? 'errorEnvKey' : 'errorEnvDuplicate'
+     validation.env = { key, params: { line: parsedEnv.failure.line } }
+   }
+-  // singleton：草稿的生效 runtime（显式 runtime 优先、内置 id 回退）与任一
+-  // 其他存量 profile 的生效 runtime 相撞即拒绝，错误点名已有 profile。
++  // Only the default CLI binding is a singleton. Private connections have distinct routes.
+   const draftRuntime = effectiveRuntimeOf(id, draft)
+-  if (draftRuntime !== undefined) {
++  if (draftRuntime !== undefined && !(parsedEnv.ok && validReference(parsedEnv.env[CONNECTION_REF] ?? ''))) {
+     for (const [existingId, existing] of Object.entries(agents)) {
+-      if (existingId === editingId) continue
++      if (existingId === editingId || existing.env[CONNECTION_REF]) continue
+       if (effectiveRuntimeOf(existingId, existing) !== draftRuntime) continue
+       validation.runtime = {
+         key: 'errorRuntimeTaken',
 @@ -340,8 +336,6 @@ export interface PanelSettingsState {
    status: 'loading' | 'invalid' | 'unavailable' | 'ready'
    writable: boolean
@@ -611,9 +632,10 @@ index c3325d6..262e7da 100644
    },
    health: {
 diff --git a/src/client/index.ts b/src/client/index.ts
+index c2a12bd..f5eae5f 100644
 --- a/src/client/index.ts
 +++ b/src/client/index.ts
-@@ -86,6 +86,7 @@
+@@ -86,6 +86,7 @@ import { AcpAuditViewVisibility } from './ui/audit-view-visibility.ts'
  import { createAcpJsonStringWrapping, type AcpJsonStringWrapping } from './ui/json-tree.ts'
  import { en, zh } from './ui/locales.ts'
  import type { AcpRemoteLike } from './data/acp-remote.ts'
@@ -621,9 +643,20 @@ diff --git a/src/client/index.ts b/src/client/index.ts
  import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
  import type { SessionId } from '@deepseek-ai/dsh-session/types'
  import type { IWorkspaces } from '@deepseek-ai/dsh-api-workspace-controller/client'
-@@ -231,9 +232,6 @@
+@@ -229,11 +230,16 @@ async function registerUi(ctx: ClientContext): Promise<void> {
+       void panelController.refreshAgentHealth(agentId)
+     },
      saveAgent: (editingId, draft) => panelController.saveAgent(editingId, draft),
-     deleteAgent: (id) => panelController.deleteAgent(id),
+-    deleteAgent: (id) => panelController.deleteAgent(id),
++    deleteAgent: async (id) => {
++      const failure = await panelController.deleteAgent(id)
++      if (failure !== undefined || !/^(codex|claude)-acp-(api|gateway)-/.test(id)) return failure
++      const cleared = await acpRemote.forgetApiConnection(id)
++      if (!cleared.ok || !cleared.value) return ctx.locale.resolveText({
++        zh: '连接已移除，但无法确认密钥已清除。请检查工作台上的凭据文件。',
++        en: 'Connection removed. Check the credential file on the host because key deletion was not confirmed.',
++      })
++    },
      notifyOutcome: feedback.report,
 -    setAiApproval: (enabled) => panelController.setAiApproval(enabled),
 -    setOpenCodeReviewModel: (id, value) => panelController.setOpenCodeReviewModel(id, value),
@@ -631,7 +664,7 @@ diff --git a/src/client/index.ts b/src/client/index.ts
      countBoundSessions: (id) => panelController.countBoundSessions(id),
    }
    const settingsT = ctx.locale.bind('settings.acp') as AcpTranslate
-@@ -286,7 +284,7 @@
+@@ -286,7 +292,7 @@ async function registerUi(ctx: ClientContext): Promise<void> {
      ctx.slots.register(
        {
          name: 'plugins.bundle.config',
@@ -640,7 +673,7 @@ diff --git a/src/client/index.ts b/src/client/index.ts
          locale: 'settings.acp',
          store: createAcpPanelStore,
          inject: (actions: AcpPanelStoreActions) => {
-@@ -394,6 +392,28 @@
+@@ -394,6 +400,28 @@ async function registerUi(ctx: ClientContext): Promise<void> {
    ctx.on('connection/reset', () => handoffs.reconnect())
    ctx.effect(() => () => handoffs.dispose(), 'dsh-acp: session handoffs')
    const coordinator = new CrossBackendCoordinator(ctx, managedRoutes.store, handoffs)
@@ -660,7 +693,7 @@ diff --git a/src/client/index.ts b/src/client/index.ts
 +            if (!managedRoutes.owns(target.provider)) await managedRoutes.refresh()
 +            return coordinator.offerAgentSwitch(sessionId as SessionId, target)
 +          },
-+          hasAgent: (id: string) => Object.hasOwn(settingsScope.getSnapshot().value?.agents ?? {}, id),
++          settings: { getSnapshot: () => settingsScope.getSnapshot(), subscribe: (fn: () => void) => settingsScope.subscribe(fn) },
 +        }),
 +      },
 +      AgentOnboarding,
@@ -999,10 +1032,11 @@ index c5b29c2..6ccd18b 100644
                edit({ command: value })
              },
 diff --git a/src/contract/account-usage.ts b/src/contract/account-usage.ts
-index 91fe9a1..2abadac 100644
+index 91fe9a1..baf9170 100644
 --- a/src/contract/account-usage.ts
 +++ b/src/contract/account-usage.ts
-@@ -1,7 +1,4 @@
+@@ -1,7 +1,5 @@
++import { CONNECTION_REF } from '../onboarding/contract.ts'
  import { effectiveRuntimeOf, retiredAgentReason, type AcpAgentConfig } from './agent-config.ts'
 -import { isAnonymousCodeBuddyLaunch } from './codebuddy-profile.ts'
 -import { isLocalOpenCodeReviewProfile, isOpenCodeReviewModel } from './opencode-review.ts'
@@ -1010,7 +1044,13 @@ index 91fe9a1..2abadac 100644
 
  import type { AcpAccountProvider } from './remote.ts'
 
-@@ -24,11 +21,10 @@ export function accountUsageProvider(
+@@ -19,16 +17,16 @@ export function accountUsageProvider(
+   platform?: string,
+   inherited?: Readonly<Record<string, string | undefined>>,
+ ): AcpAccountProvider | undefined {
++  if (config.env[CONNECTION_REF] || config.env['MOTHERSHIP_CLI_PROVIDER'] || config.env['OPENAI_API_KEY'] || config.env['CODEX_API_KEY']) return undefined
+   // A relative path belongs to the Agent's workspace. A settings-page query has no such cwd.
+   if (/[\\/]/.test(config.command) && !absolutePath(config.command, platform)) return undefined
    if (retiredAgentReason(id, config)) return undefined
    const runtime = effectiveRuntimeOf(id, config)
    const file = config.command.split(/[\\/]/).at(-1)?.toLowerCase()
@@ -1024,7 +1064,7 @@ index 91fe9a1..2abadac 100644
    ) {
      // The wrapper's ACP path applies these overrides; its 'cli app-server' path skips them.
      // The local subprocess provider inherits these non-secret-shaped keys; profile overrides win.
-@@ -45,7 +41,7 @@ export function accountUsageProvider(
+@@ -45,7 +43,7 @@ export function accountUsageProvider(
    }
    if (
      (runtime === undefined || runtime === 'antigravity') &&
@@ -1033,7 +1073,7 @@ index 91fe9a1..2abadac 100644
      config.args[0] === 'acp' &&
      (config.args.length === 1 || (config.args.length === 2 && config.args[1] === '--stdio'))
    )
-@@ -58,28 +54,10 @@ interface AcpAccountUsageLink {
+@@ -58,28 +56,10 @@ interface AcpAccountUsageLink {
    readonly site: 'cn' | 'intl' | 'provider'
  }
 
@@ -1063,7 +1103,7 @@ index 91fe9a1..2abadac 100644
  ): readonly string[] | undefined {
    const file = config.command
      .split(/[\\/]/)
-@@ -87,7 +65,10 @@ function launchArgs(
+@@ -87,7 +67,10 @@ function launchArgs(
      ?.toLowerCase()
      .replace(/\.(cmd|exe)$/, '')
    if (file === binary) return config.args
@@ -1075,13 +1115,14 @@ index 91fe9a1..2abadac 100644
    const index = config.args[0] === '-y' || config.args[0] === '--yes' ? 1 : 0
    return registryPackage.test(config.args[index] ?? '') ? config.args.slice(index + 1) : undefined
  }
-@@ -96,43 +77,12 @@ function launchArgs(
+@@ -96,43 +79,12 @@ function launchArgs(
  export function accountUsageLinks(
    id: string,
    config: Pick<AcpAgentConfig, 'command' | 'args' | 'env' | 'runtime'>,
 -  model?: string,
  ): readonly AcpAccountUsageLink[] {
-   if (retiredAgentReason(id, config)) return []
+-  if (retiredAgentReason(id, config)) return []
++  if (config.env[CONNECTION_REF] || retiredAgentReason(id, config)) return []
    const runtime = effectiveRuntimeOf(id, config)
 -  if ((runtime === 'codebuddy' || !runtime) && isAnonymousCodeBuddyLaunch(config))
 -    return codeBuddyUsageLinks(config.env)
@@ -3188,11 +3229,24 @@ index 89c9c7a..0000000
 -  }
 -}
 diff --git a/src/host/composition/agent-launch.ts b/src/host/composition/agent-launch.ts
-index ba6f8c0..a3664f8 100644
+index ba6f8c0..be35fc8 100644
 --- a/src/host/composition/agent-launch.ts
 +++ b/src/host/composition/agent-launch.ts
-@@ -48,7 +48,7 @@ export async function prepareAgentLaunch(
-   let env = await acpLaunchEnvironment({ config })
+@@ -1,7 +1,7 @@
+ /** Prepare native Agent process arguments and environment; MCP is negotiated after initialize. */
+ /// <reference types="node" />
+ import type { AcpAgentId, AcpStubAgentConfig } from '../../contract/agent-config.ts'
+-import { acpLaunchEnvironment } from '../../domain/session/launch-fingerprint.ts'
++import { connectionEnvironment } from '../../onboarding/connections.ts'
+ import { buildAcpSpawnPlan } from '../../domain/policy/sandbox.ts'
+ import type { AcpRuntimeLaunch } from '../../runtime/session/session-runtime.ts'
+ import { prepareAgyPreToolUseLaunch } from '../../runtime/process/agy-pre-tool-use.ts'
+@@ -45,10 +45,10 @@ export async function prepareAgentLaunch(
+   config: AcpStubAgentConfig,
+   hook?: Pick<Parameters<typeof prepareAgyPreToolUseLaunch>[0], 'cwd' | 'onPreToolUse' | 'resolveExecutable'>,
+ ): Promise<AcpRuntimeLaunch> {
+-  let env = await acpLaunchEnvironment({ config })
++  let env = await connectionEnvironment(config)
    // Discovery can initialize this process before MCP tools become available;
    // the same connection needs the bypass when its first DSH session is opened.
 -  if (runtime === 'codex' || runtime === 'devin') env = loopbackEnvironment(env, ['127.0.0.1'])
@@ -3291,14 +3345,14 @@ index 953d43e..0000000
 -  }
 -}
 diff --git a/src/host/composition/config.ts b/src/host/composition/config.ts
-index d992cdc..6ef27d4 100644
+index d992cdc..1b44c24 100644
 --- a/src/host/composition/config.ts
 +++ b/src/host/composition/config.ts
 @@ -2,6 +2,7 @@
  import z from '@deepseek-ai/schemastery'
  import type { Volatile } from '@deepseek-ai/cordis'
  import { posix, win32 } from 'node:path'
-+import { ONBOARDING_CATALOG_IDS, isOnboardingAgent } from '../../onboarding/contract.ts'
++import { CONNECTION_REF, connectionId, matchesConnection, isOnboardingAgent } from '../../onboarding/contract.ts'
  import {
    ACP_AGENT_IDS,
    ACP_AGENT_ID_PATTERN,
@@ -3340,16 +3394,39 @@ index d992cdc..6ef27d4 100644
      args: [...args] as string[],
      env: { ...env } as Record<string, string>,
      ...(loginHint === undefined ? {} : { loginHint }),
-@@ -101,7 +92,7 @@ function agentConfigOf(id: string, raw: unknown): AcpAgentConfig {
+@@ -99,31 +90,6 @@ function agentConfigOf(id: string, raw: unknown): AcpAgentConfig {
+   }
+ }
 
- /**
-  * （ 内置 runtime 唯一性）内置 runtime singleton 的跨条目校验：每个内置 runtime
+-/**
+- * （ 内置 runtime 唯一性）内置 runtime singleton 的跨条目校验：每个内置 runtime
 - * （devin/codex/claude/codebuddy/antigravity）至多一个 profile。生效绑定 = 显式 `runtime`
-+ * （codex/claude/antigravity）至多一个 profile。生效绑定 = 显式 `runtime`
-  * 字段优先，缺席时按 agent id 回退（与 effectiveRuntimeOf 同口径）。重复的
-  * 内置 runtime 会让安装检查、模型目录与会话恢复无法稳定指向唯一配置，
-  * 因此必须拒绝。
-@@ -134,18 +125,18 @@ export const acpSettingsSchema: ((value: unknown) => AcpSettings) & { toJSON():
+- * 字段优先，缺席时按 agent id 回退（与 effectiveRuntimeOf 同口径）。重复的
+- * 内置 runtime 会让安装检查、模型目录与会话恢复无法稳定指向唯一配置，
+- * 因此必须拒绝。
+- * 无 runtime 身份的 generic profile 不受限（多实例靠稳定 profile id 区分）。
+- * 错误点名已有 profile（id + 显示名），不自动覆盖/删除——绕过 UI 直写
+- * settings 同样被本闸拒绝。
+- */
+-function assertSingletonRuntimes(agents: Record<string, AcpAgentConfig>): void {
+-  const bound = new Map<AcpAgentId, string>()
+-  for (const [id, config] of Object.entries(agents)) {
+-    const runtime = effectiveRuntimeOf(id, config)
+-    if (runtime === undefined) continue
+-    const existing = bound.get(runtime)
+-    if (existing !== undefined) {
+-      throw new TypeError(
+-        `dsh-acp settings: agents.${id} duplicates the built-in runtime "${runtime}" already bound by agents.${existing} ("${agents[existing]?.name ?? existing}"); a built-in runtime is a singleton — edit the existing profile instead`,
+-      )
+-    }
+-    bound.set(runtime, id)
+-  }
+-}
+-
+ /**
+  * Validating resolver for the `dsh-acp` namespace: an absent section resolves
+  * to zero agents; an invalid one throws, which is how the settings service
+@@ -134,18 +100,18 @@ export const acpSettingsSchema: ((value: unknown) => AcpSettings) & { toJSON():
      if (value === undefined) value = {}
      if (!isPlainObject(value))
        throw new TypeError('dsh-acp settings: the section must be an object with an "agents" map')
@@ -3363,20 +3440,21 @@ index d992cdc..6ef27d4 100644
      if (!isPlainObject(rawAgents)) throw new TypeError('dsh-acp settings: "agents" must be a map of agent id → config')
      const agents: Record<string, AcpAgentConfig> = {}
 -    for (const [id, raw] of Object.entries(rawAgents)) agents[id] = agentConfigOf(id, raw)
+-    assertSingletonRuntimes(agents)
+-    return { agents, aiApproval, devinReviewModel }
 +    for (const [id, raw] of Object.entries(rawAgents)) {
 +      const config = agentConfigOf(id, raw)
 +      const runtime = effectiveRuntimeOf(id, config)
-+      if (!runtime || !isOnboardingAgent(runtime) || id !== ONBOARDING_CATALOG_IDS[runtime])
++      if (!runtime || !isOnboardingAgent(runtime) || !matchesConnection(runtime, id) ||
++          id !== connectionId(runtime, config.env[CONNECTION_REF]))
 +        throw new TypeError('Only the Codex, Claude Code, and Antigravity catalog profiles can be configured.')
 +      agents[id] = config
 +    }
-     assertSingletonRuntimes(agents)
--    return { agents, aiApproval, devinReviewModel }
 +    return { agents }
    },
    { toJSON: () => SettingsSchema.toJSON() },
  )
-@@ -157,7 +148,6 @@ const AgentSchema = z.object({
+@@ -157,7 +123,6 @@ const AgentSchema = z.object({
    env: z.dict(z.string()).default({}),
    loginHint: z.string(),
    catalogId: z.string(),
@@ -3384,7 +3462,7 @@ index d992cdc..6ef27d4 100644
    // The business validator accepts active identities and one retained retirement marker.
    // Do not expose the retired marker as a selectable runtime in a native enum.
    runtime: z.string(),
-@@ -165,14 +155,10 @@ const AgentSchema = z.object({
+@@ -165,14 +130,10 @@ const AgentSchema = z.object({
  const AgentsSchema = z.dict(AgentSchema)
  const SettingsSchema = z.object({
    agents: AgentsSchema.default({}),
@@ -3458,7 +3536,7 @@ index 511cd0b..06855f4 100644
    refreshConfig()
    ready.resolve()
 diff --git a/src/host/composition/llm-stub.ts b/src/host/composition/llm-stub.ts
-index 123c514..e00d662 100644
+index 123c514..af3dffa 100644
 --- a/src/host/composition/llm-stub.ts
 +++ b/src/host/composition/llm-stub.ts
 @@ -18,7 +18,6 @@ import type * as acp from '@agentclientprotocol/sdk'
@@ -3469,7 +3547,15 @@ index 123c514..e00d662 100644
  import { modelProbeOptions, supportsAgentManagedModels } from '../../agents/compatibility.ts'
  import { acpConfigOptionsSnapshot } from '../../domain/session/acp-config-options.ts'
  import { acpCanonicalHash16 } from '../../persistence/sidecar.ts'
-@@ -219,17 +218,6 @@ export function probeModels(provider: string, configOptions: AcpProbeResult['con
+@@ -214,22 +213,12 @@ export function probeModels(provider: string, configOptions: AcpProbeResult['con
+       })
+     }
+   }
+-  if (models.length === 0)
+-    return [{ provider, id: ACP_CURRENT_CONFIG_MODEL_ID, name: acpRouteNames.en.agentCurrentConfiguration }]
++  // Never select the first catalog item as a substitute for the CLI default.
++  if (!option || !seen.has(String(option.currentValue)))
++    models.push({ provider, id: ACP_CURRENT_CONFIG_MODEL_ID, name: acpRouteNames.en.agentCurrentConfiguration })
    return disambiguateModelLabels(models)
  }
 
@@ -3487,7 +3573,7 @@ index 123c514..e00d662 100644
  export function supportsNamedModelSwitch(
    result: Pick<
      Extract<AcpProbeCacheEntry['result'], { kind: 'ok' }>,
-@@ -468,7 +456,7 @@ export class AcpStubAdapter extends LlmAdapter {
+@@ -468,7 +457,7 @@ export class AcpStubAdapter extends LlmAdapter {
        // the confirmed options from the disposable probe session so DSH does not
        // offer a level (for example Codex Mini + Ultra) that the live session
        // would immediately reject.
@@ -3586,10 +3672,15 @@ index b8764bb..fe9885c 100644
    const recovery = localRecovery ?? (await sidecar.readRecoveryState(sessionId as never))
    const confirmed =
 diff --git a/src/host/composition/profile-adapter.ts b/src/host/composition/profile-adapter.ts
-index a4bdbb3..747dda1 100644
+index a4bdbb3..865f2b1 100644
 --- a/src/host/composition/profile-adapter.ts
 +++ b/src/host/composition/profile-adapter.ts
-@@ -11,7 +11,6 @@ import {
+@@ -1,3 +1,4 @@
++import { connectionEnvironment } from '../../onboarding/connections.ts'
+ /** ACP profile as an ordinary DSH LLM provider route. */
+ /// <reference types="node" />
+
+@@ -11,7 +12,6 @@ import {
  } from './notification-activities.ts'
  import { ACP_ACTIVITY_RAW_MAX } from '../../persistence/sidecar.ts'
  import { sameTransferLocation } from '../../contract/handoff.ts'
@@ -3597,7 +3688,7 @@ index a4bdbb3..747dda1 100644
  import { SessionControls, acpSelectValues } from './session-controls.ts'
  import type {
    AcpAgentSessionSnapshotView as AgentSessionSnapshotView,
-@@ -42,7 +41,6 @@ import type {
+@@ -42,7 +42,6 @@ import type {
  } from '@deepseek-ai/dsh-llm'
  import {
    AcpStubAdapter,
@@ -3605,15 +3696,17 @@ index a4bdbb3..747dda1 100644
    reasoningInfoFromConfigOptions,
    supportsNamedModelSwitch,
  } from './llm-stub.ts'
-@@ -57,7 +55,7 @@ import {
+@@ -57,9 +56,8 @@ import {
    AcpSessionRefreshRetryError,
    AcpSessionRuntime,
  } from '../../runtime/session/session-runtime.ts'
 -import type { AcpPendingAgentTurnFailure, AcpRuntimeContextUsage } from '../../runtime/session/session-runtime.ts'
 +import type { AcpRuntimeContextUsage } from '../../runtime/session/session-runtime.ts'
  import {
-   acpLaunchEnvironment,
+-  acpLaunchEnvironment,
    acpLaunchFingerprint,
+   acpLaunchFingerprintsCompatible,
+   profileLaunchIdentityHash,
 @@ -70,7 +68,6 @@ import { agyPreToolPolicy } from './agy-pre-tool-policy.ts'
  import { buildAcpSpawnPlan } from '../../domain/policy/sandbox.ts'
  import { effectiveRuntimeOf, retiredAgentReason } from '../../contract/agent-config.ts'
@@ -3646,6 +3739,15 @@ index a4bdbb3..747dda1 100644
  import type { AcpNativeQuestionUnavailable, AcpNativeUserQuestionService } from '../../domain/policy/elicitation.ts'
  import { normalizeAcpConfigOptionKey } from '../../contract/config-options.ts'
  import {
+@@ -263,7 +253,7 @@ function createNativeProfileProbe(
+             log(message, { acpProvider: provider, operation: 'probe-process', result: 'warning' }),
+         }),
+     prepareProbe: async ({ config: probeConfig, argv }) => {
+-      const env = await acpLaunchEnvironment({ config: probeConfig })
++      const env = await connectionEnvironment(probeConfig)
+       const plan = buildAcpSpawnPlan({
+         mode: 'danger-full-access',
+         argv,
 @@ -413,7 +403,6 @@ export interface AcpProfileRuntime {
    readonly contextUsage?: AcpRuntimeContextUsage | undefined
    readonly lastRestoreRefreshedCancelledSession?: boolean | undefined
@@ -5356,20 +5458,32 @@ index 6bb4df3..03ba9f2 100644
        if (fields.signInRequired) return { ...EMPTY, provider, status: 'signin-required', checkedAt: Date.now() }
        if (hasAccountFields(fields)) return { ...fields, provider, status: 'ready', checkedAt: Date.now() }
 diff --git a/src/remote/service.ts b/src/remote/service.ts
+index c7dd186..0ea350b 100644
 --- a/src/remote/service.ts
 +++ b/src/remote/service.ts
-@@ -37,6 +37,10 @@
+@@ -1,8 +1,7 @@
+ /**
+  * dshAcp Remote service。
+  *
+- * 登录遵循 external-login-only：用户只在 Agent 自带 CLI 中登录，面板仅展示
+- * 探针状态和 loginHint。ACP 会话的控制面只通过 host-owned recovery/session-control 方法暴露；模型选择、
++ * 连接和凭据只由工作台所有者管理。ACP 会话的控制面只通过 host-owned recovery/session-control 方法暴露；模型选择、
+  * 权限和 elicitation 仍由 DSH 原生面或 host handler 处理。公开方法为 health、
+  * backendOf、boundSessions、audit/activity timeline、recovery 和 agent session controls。
+  * 所有调用都走宿主 typed Remote，不保留手写 HTTP 写旁路。
+@@ -37,6 +36,11 @@
 
  /// <reference types="node" />
 
++import { forgetApiKey } from '../onboarding/connections.ts'
 +import { inspectLogin } from '../onboarding/install.ts'
-+import { ONBOARDING_CATALOG_IDS, isOnboardingAgent } from '../onboarding/contract.ts'
++import { CONNECTION_REF, ONBOARDING_CATALOG_IDS, isOnboardingAgent, matchesConnection, connectionId } from '../onboarding/contract.ts'
 +import type { LoginState, OnboardingAction, OnboardingView } from '../onboarding/contract.ts'
 +import { AgentOnboarding } from '../onboarding/host-onboarding.ts'
  import os from 'node:os'
  import type { AcpCreatedAgentSession } from '../contract/created-agent-session.ts'
  import { AccountUsageService } from './account/service.ts'
-@@ -55,10 +59,6 @@
+@@ -55,11 +59,7 @@ import {
    retiredAgentReason,
  } from '../domain/session/agent-config.ts'
  import { ACP_CONFIG_IDENTIFIER_MAX } from '../contract/config-options.ts'
@@ -5377,10 +5491,20 @@ diff --git a/src/remote/service.ts b/src/remote/service.ts
 -import { isOpenCodeReviewModel } from '../contract/opencode-review.ts'
 -import { approvalReviewAgent, supportsLocalApprovalReview } from '../contract/approval-review.ts'
 -import { reviewPeerStatus } from '../contract/review-peer.ts'
- import { acpModelSelection, isAcpModelRouteWithinBounds } from '../contract/model-selection.ts'
+-import { acpModelSelection, isAcpModelRouteWithinBounds } from '../contract/model-selection.ts'
++import { acpModelConfigOption, acpDeclaredModelRoute, ACP_CURRENT_CONFIG_MODEL_ID, acpModelSelection, isAcpModelRouteWithinBounds } from '../contract/model-selection.ts'
  import { acpProbeConfigKey, acpVersionCompatibility, catalogIdOf } from '../domain/session/agent-config.ts'
  import { registryVersionOf } from '../domain/session/registry-versions.ts'
-@@ -560,7 +560,6 @@
+ import type { AcpAgentConfig } from '../domain/session/agent-config.ts'
+@@ -236,6 +236,7 @@ export interface AcpProbeSnapshotLike {
+   readonly result:
+     | {
+         readonly kind: 'ok'
++        readonly configOptions?: readonly acp.SessionConfigOption[] | undefined
+         readonly models: readonly { readonly id: string; readonly name?: string }[]
+         readonly authMethods?: readonly acp.AuthMethod[]
+         /** initialize 握手原值（现在随缓存保留；缺失时 health 行归 null）。 */
+@@ -560,7 +561,6 @@ interface ResolvedDeps {
    readonly activityReadStatus: NonNullable<AcpRemoteServiceDeps['activityReadStatus']> | null
    readonly projectedSubagentIds: NonNullable<AcpRemoteServiceDeps['projectedSubagentIds']> | null
    readonly imageInputAvailable: boolean
@@ -5388,7 +5512,7 @@ diff --git a/src/remote/service.ts b/src/remote/service.ts
  }
 
  /**
-@@ -583,6 +582,7 @@
+@@ -583,6 +583,7 @@ export class AcpRemoteService extends TypertRemoteService {
    private readonly accounts: AccountUsageService
    private readonly resolved: ResolvedDeps
    private readonly recoveryOperations = new Set<string>()
@@ -5396,25 +5520,25 @@ diff --git a/src/remote/service.ts b/src/remote/service.ts
 
    constructor(ctx: Context, deps: AcpRemoteServiceDeps) {
      super(ctx, 'dshAcp')
-@@ -596,6 +596,8 @@
+@@ -596,6 +597,9 @@ export class AcpRemoteService extends TypertRemoteService {
        deps.registry.registeredProviderGenerations,
      )
      ctx.effect(() => () => this.accounts.close())
++    this.onboarding.registered = (agent, ref) => deps.registry.agents().has(connectionId(agent, ref))
 +    this.onboarding.onLoggedIn = (agent) => this.accounts.invalidate(ONBOARDING_CATALOG_IDS[agent])
 +    ctx.effect(() => () => this.onboarding.dispose())
      this.resolved = {
        nativeForkScope: deps.nativeForkScope,
        handoff: deps.handoff,
-@@ -635,9 +637,52 @@
+@@ -635,11 +639,61 @@ export class AcpRemoteService extends TypertRemoteService {
        activityReadStatus: deps.activityReadStatus ?? null,
        projectedSubagentIds: deps.projectedSubagentIds ?? null,
        imageInputAvailable: deps.imageInputAvailable ?? false,
 -      localAiReview:
 -        subprocess.ok && subprocess.seam.localExecution === true && supportsLocalApprovalReview(process.platform),
--    }
-+    }
-+  }
-+
+     }
+   }
+
 +  private onboardingTarget(sessionId: string, agent: string) {
 +    validateActivitySessionId(sessionId)
 +    const principal = this.ctx.invocation?.peer.principal
@@ -5436,9 +5560,13 @@ diff --git a/src/remote/service.ts b/src/remote/service.ts
 +  /** Read just the requested route using the adapter's config-keyed, bounded probe cache.
 +   * A failed probe must not promote the model menu's retained, last-good list to a live connection. */
 +  @Remote({ resources: { session: (sessionId) => SessionId(sessionId) } })
-+  async onboardingModel(sessionId: string, agent: string): Promise<string | null> {
-+    const id = ONBOARDING_CATALOG_IDS[this.onboardingTarget(sessionId, agent)]
++  async onboardingModel(sessionId: string, agent: string, profileId?: string): Promise<string | null> {
++    const target = this.onboardingTarget(sessionId, agent)
++    const id = profileId ?? ONBOARDING_CATALOG_IDS[target]
++    if (!matchesConnection(target, id)) throw badRequest('Invalid Agent connection')
 +    const registry = this.resolved.registry
++    const ref = registry.agents().get(id)?.env[CONNECTION_REF]
++    if (ref) this.onboarding.acknowledge(target, ref)
 +    const cache = registry.probeCacheFor(id)
 +    if (!cache || !this.resolved.hostCompatible()) return null
 +    const route = acpRouteId(id)
@@ -5450,18 +5578,42 @@ diff --git a/src/remote/service.ts b/src/remote/service.ts
 +    if (!config || cache !== registry.probeCacheFor(id) || snapshot?.key !== acpProbeConfigKey(config) ||
 +        snapshot.result.kind !== 'ok') return null
 +    if (before?.result.kind === 'error') registry.modelsChanged?.([id])
-+    // probeModels provides current-config as the sole entry for agents without a declared model list.
-+    return snapshot.result.models[0]?.id ?? null
++    const current = acpModelConfigOption(snapshot.result.configOptions)?.currentValue
++    const models = snapshot.result.models
++    return models.find(model => current && model.id === acpDeclaredModelRoute(String(current)))?.id
++      ?? models.find(model => model.id === ACP_CURRENT_CONFIG_MODEL_ID)?.id
++      ?? (models.length === 1 ? models[0]!.id : null)
 +  }
 +
 +  /** Install and authenticate on this Host for the owner of the originating session. */
 +  @Remote({ resources: { session: (sessionId) => SessionId(sessionId) } })
 +  async onboardAgent(sessionId: string, agent: string, action: OnboardingAction, id?: string, code?: string): Promise<OnboardingView | null> {
 +    return this.onboarding.execute(sessionId, this.onboardingTarget(sessionId, agent), action, id, code)
++  }
++
+   /** Create or reconcile an owner-initiated transfer without exposing unrestricted history. */
+   @Remote({ resources: { session: (sessionId) => SessionId(sessionId) } })
+   async handoff(sessionId: string, command: AcpHandoffCommand): Promise<AcpHandoffView | null> {
+@@ -702,6 +756,18 @@ export class AcpRemoteService extends TypertRemoteService {
+     await this.resolved.restoreHandoffSource(id, source, target, authorize)
    }
 
-   /** Create or reconcile an owner-initiated transfer without exposing unrestricted history. */
-@@ -1314,22 +1359,6 @@
++  /** Only remove the API secret of an explicitly deleted private profile. */
++  @Remote
++  async forgetApiConnection(agentId: string): Promise<boolean> {
++    const principal = this.ctx.invocation?.peer.principal
++    if (principal?.kind !== 'owner' ||
++        this.ctx.get('remoteAccess')?.decide({ principal, action: 'settings/mutate', resources: [{ kind: 'global' }] }).kind !== 'allow')
++      throw acpRemoteFailure('user-rejected', 'Host settings access is required.')
++    if (this.resolved.registry.agents().has(agentId) ||
++        !(matchesConnection('codex', agentId) || matchesConnection('claude', agentId))) return false
++    return forgetApiKey(agentId.replace(/^(codex|claude)-acp-/, ''))
++  }
++
+   /** Global account metadata is visible only to a caller who can manage Host settings. */
+   @Remote
+   async accountUsage(agentId: string, refresh?: boolean): Promise<AcpAccountUsageView> {
+@@ -1314,22 +1380,6 @@ export class AcpRemoteService extends TypertRemoteService {
          // 版本参考共用同一绑定事实：runtime 绑定 → catalogIdOf → 快照
          // version；普通 profile 按 agent id 直查。
          const referenceVersion = registryVersionOf(catalogIdOf(id, config))
@@ -5484,7 +5636,7 @@ diff --git a/src/remote/service.ts b/src/remote/service.ts
          return {
            id,
            name: config.name,
-@@ -1339,9 +1368,6 @@
+@@ -1339,9 +1389,6 @@ export class AcpRemoteService extends TypertRemoteService {
            executable,
            version,
            probe: probeRow(matchingSnapshot, referenceVersion, this.resolved.imageInputAvailable),
@@ -5494,7 +5646,7 @@ diff --git a/src/remote/service.ts b/src/remote/service.ts
            state: deriveAcpAgentState(hostCompatible, matchingSnapshot?.result),
          }
        }),
-@@ -1358,7 +1384,6 @@
+@@ -1358,7 +1405,6 @@ export class AcpRemoteService extends TypertRemoteService {
      return {
        providers,
        liveSessions,
@@ -7037,9 +7189,10 @@ diff --git a/src/client/ui/AccountUsageRow.ts b/src/client/ui/AccountUsageRow.ts
    )
  }
 diff --git a/src/client/ui/locales.ts b/src/client/ui/locales.ts
+index 379f4d8..cd6ed96 100644
 --- a/src/client/ui/locales.ts
 +++ b/src/client/ui/locales.ts
-@@ -176,7 +176,7 @@
+@@ -176,7 +176,7 @@ const zh = {
    accountWebsiteInternational: '用量指南（国际站）',
    accountSignIn: 'Agent CLI 未检测到已登录的账户',
    accountNotProvided: '当前模型未提供套餐信息',
@@ -7048,7 +7201,16 @@ diff --git a/src/client/ui/locales.ts b/src/client/ui/locales.ts
    accountPlan: '套餐',
    accountCredits: '剩余点数',
    accountCreditsAvailable: '可用',
-@@ -497,7 +497,7 @@
+@@ -226,7 +226,7 @@ const zh = {
+   catalogManualCommand: '请在运行 Agent 的主机安装对应平台的程序，并填写命令路径',
+   edit: '编辑',
+   remove: '删除',
+-  removeConfirm: '删除 Agent「{name}」？删除后将无法在模型菜单中选择它',
++  removeConfirm: '删除 Agent「{name}」？此操作会移除模型菜单中的连接并清除该连接单独保存的 API 密钥。',
+   removeConfirmBound:
+     '{count} 个既有会话正在使用此 Agent 配置；删除后这些会话将无法使用该 Agent，也不会自动改用其他 Agent',
+   removing: '删除中…',
+@@ -497,7 +497,7 @@ const zh = {
    crossBackendKeepModel: '保留当前模型',
    handoffStart: '交接会话',
    handoffBlank: '新建空白会话',
@@ -7057,7 +7219,7 @@ diff --git a/src/client/ui/locales.ts b/src/client/ui/locales.ts
    handoffHint: '让当前会话生成摘要。你可以编辑后发给 {target}。',
    handoffSummarizing: '正在整理交接摘要…',
    handoffReady: '交接文档已就绪。',
-@@ -537,7 +537,7 @@
+@@ -537,7 +537,7 @@ const zh = {
    crossBackendDiagnostics: '查看技术详情',
    crossBackendSourceUnavailable:
      '原 Agent 已移除。你可以用所选模型开始独立会话，也可以取消并保留原对话。恢复原 Agent 后即可尝试续聊。',
@@ -7066,7 +7228,7 @@ diff --git a/src/client/ui/locales.ts b/src/client/ui/locales.ts
    crossBackendExistingHistory:
      '无法确认原模型。新会话将使用所选模型，历史和草稿留在这里。取消后，若要继续原对话，请先重新选择模型。',
  } as const
-@@ -728,7 +728,7 @@
+@@ -728,7 +728,7 @@ const en: Record<AcpLocaleKey, string> = {
    accountWebsiteInternational: 'Usage guide (International)',
    accountSignIn: 'No signed-in account found in the Agent CLI',
    accountNotProvided: 'Plan information is unavailable for the current model',
@@ -7075,6 +7237,15 @@ diff --git a/src/client/ui/locales.ts b/src/client/ui/locales.ts
    accountPlan: 'Plan',
    accountCredits: 'Credits remaining',
    accountCreditsAvailable: 'Available',
+@@ -781,7 +781,7 @@ const en: Record<AcpLocaleKey, string> = {
+   catalogManualCommand: 'Install the executable for the machine running the Agent, then enter its command path.',
+   edit: 'Edit',
+   remove: 'Delete',
+-  removeConfirm: 'Delete Agent "{name}"? It will no longer be available in the model menu.',
++  removeConfirm: 'Delete Agent "{name}"? This removes the route and any API key saved specifically for it.',
+   removeConfirmBound:
+     '{count} existing sessions use this Agent configuration. Deleting it makes that Agent unavailable to those sessions; they will not switch to another Agent automatically.',
+   removing: 'Deleting…',
 diff --git a/src/client/coordinator/cross-backend-coordinator.ts b/src/client/coordinator/cross-backend-coordinator.ts
 --- a/src/client/coordinator/cross-backend-coordinator.ts
 +++ b/src/client/coordinator/cross-backend-coordinator.ts
@@ -7125,3 +7296,23 @@ diff --git a/src/client/coordinator/cross-backend-coordinator.ts b/src/client/co
    }
 
    async beginHandoff(key: string, locale: 'zh' | 'en'): Promise<void> {
+@@ -686,7 +726,18 @@
+         }
+         if (!current()) return withdrawn
+         try {
+-          const child = await createIndependentChild(sessions, requested, location)
++          // A cwd-only blank session opens the native directory picker. Picking a
++          // directory creates another session and silently drops the Agent choice.
++          // Register the original project only after confirmation, never on open.
++          let destination = location
++          if (!location.workspaceId && location.cwd) {
++            const workspaces = this.ctx.get('workspaces') as IWorkspaces
++            const { workspaceId } = await workspaces.create({ path: location.cwd })
++            if (!current() || !await this.verifyTicket(ticket.key)) return withdrawn
++            const { cwd: _cwd, ...rest } = location
++            destination = { ...rest, workspaceId }
++          }
++          const child = await createIndependentChild(sessions, requested, destination)
+           this.uncertainCreations.delete(ticket.key)
+           return { sessionId: child }
+         } catch (error) {

@@ -17,6 +17,7 @@ async function phase(manager, session, agent, id, wanted) {
   assert.fail(`Did not reach ${wanted}: ${manager.execute(session, agent, 'status', id)?.phase}`)
 }
 
+const isolated = async (_agent, profile) => ({ profile: { ...profile, ref: 'mock' }, env: {} })
 const prepared = { cli: '/bin/example', profile: { command: '/bin/example-acp', args: [], path: '/bin' } }
 
 test('only official vendor links survive parsing, with vendor-specific code handling', () => {
@@ -59,7 +60,7 @@ test('only the owning attempt can submit a code; raw vendor output never crosses
       process.stdin.once('data', bytes => process.exit(bytes.toString().trim() === 'fixture-code' ? 0 : 9))
     `]),
     undefined,
-    async () => true,
+    async () => true, isolated,
   )
   try {
     const { id } = manager.execute('owner', 'claude', 'prepare')
@@ -72,7 +73,7 @@ test('only the owning attempt can submit a code; raw vendor output never crosses
     assert.equal(manager.execute('owner', 'claude', 'code', id, 'fixture-code\nextra'), null)
     assert.equal(manager.execute('owner', 'claude', 'code', id, 'fixture-code').phase, 'verifying')
     const result = await phase(manager, 'owner', 'claude', id, 'logged-in')
-    assert.deepEqual(result, { id, phase: 'logged-in' })
+    assert.deepEqual(result, { id, phase: 'logged-in', profile: { ...prepared.profile, ref: 'mock' } })
   } finally {
     manager.dispose()
   }
@@ -94,6 +95,7 @@ test('expired attempts and unsupported hosts report distinct statuses', async ()
 test('vendor HTTP 403 produces a stable error without exposing login command output', async () => {
   const manager = new AgentOnboarding(async () => prepared, () =>
     spawn(process.execPath, ['-e', 'console.error("device code request failed: 403 Forbidden private-data");process.exitCode=1']),
+    undefined, undefined, isolated,
   )
   try {
     const { id } = manager.execute('owner', 'codex', 'prepare')
@@ -112,6 +114,7 @@ test('cancelling a resumed Claude authorization clears the prompt and rejects st
       console.log('Paste code here if prompted >')
       process.stdin.resume()
     `]),
+    undefined, undefined, isolated,
   )
   try {
     const { id } = manager.execute('owner', 'claude', 'prepare')
@@ -143,7 +146,7 @@ test('login checks distinguish absent CLI, signed-out Claude, and the adapter-bu
       { cwd: home, env: { HOME: home, PATH: bin }, encoding: 'utf8' }).trim()
     assert.equal(inspect('claude'), 'not-installed')
     await writeFile(join(bin, 'claude'), `#!/bin/sh
-if [ "$3" = "--help" ]; then echo --claudeai; exit 0; fi
+if [ "$3" = "--help" ]; then exit 2; fi
 echo '{"loggedIn":false}'
 exit 1
 `, { mode: 0o700 })
@@ -158,7 +161,53 @@ if [ "$2" = "--help" ]; then echo --device-auth; exit 0; fi
 exit 2
 `)
     assert.equal(inspect('codex'), 'unknown')
+    await mkdir(join(home, '.codex'))
+    await writeFile(join(home, '.codex/config.toml'), 'model_provider = "cc-switch"\n[model_providers.cc-switch]\n')
+    assert.equal(inspect('codex'), 'provider')
   } finally {
     await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('download progress is session scoped and cannot resurrect cancelled or completed installs', async () => {
+  let update, resolve
+  const host = new AgentOnboarding((_agent, _signal, report) => new Promise(done => { update = report; resolve = done }))
+  const first = host.execute('a', 'antigravity', 'prepare')
+  update({ stage: 'download', bytes: 4096, total: 8192 })
+  assert.deepEqual(host.execute('a', 'antigravity', 'status', first.id).progress, { stage: 'download', bytes: 4096, total: 8192 })
+  assert.equal(host.execute('b', 'antigravity', 'status', first.id), null)
+  host.execute('a', 'antigravity', 'cancel', first.id)
+  update({ stage: 'verify' })
+  resolve(prepared)
+  await wait(1)
+  assert.deepEqual(host.execute('a', 'antigravity', 'status', first.id), { id: first.id, phase: 'cancelled' })
+  const second = host.execute('b', 'antigravity', 'prepare')
+  resolve(prepared)
+  await phase(host, 'b', 'antigravity', second.id, 'prepared')
+  update({ stage: 'check' })
+  assert.equal(host.execute('b', 'antigravity', 'status', second.id).progress, undefined)
+  host.dispose()
+})
+
+test('a CLI exchange failure never marks the session connected or leaks vendor output', async () => {
+  for (const [message, error] of [
+    ['request timed out', 'login-network'],
+    ['invalid_grant', 'login-code'],
+    ['unspecified', 'login-exchange'],
+  ]) {
+    const manager = new AgentOnboarding(async () => prepared, () =>
+      spawn(process.execPath, ['-e', `
+        console.log('https://accounts.google.com/o/oauth2/auth?state=private')
+        console.log('Paste the authorization code')
+        process.stdin.once('data', () => { console.error('${message} private-data'); process.exitCode = 1 })
+      `]))
+    try {
+      const { id } = manager.execute('owner', 'antigravity', 'prepare')
+      await phase(manager, 'owner', 'antigravity', id, 'prepared')
+      manager.execute('owner', 'antigravity', 'login', id)
+      await phase(manager, 'owner', 'antigravity', id, 'authorize')
+      manager.execute('owner', 'antigravity', 'code', id, 'test-only')
+      assert.deepEqual(await phase(manager, 'owner', 'antigravity', id, 'failed'), { id, phase: 'failed', error })
+    } finally { manager.dispose() }
   }
 })

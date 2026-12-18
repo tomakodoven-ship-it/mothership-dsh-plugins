@@ -129,3 +129,10 @@ test('an automatic Antigravity read never launches a private terminal on macOS',
   assert.equal(calls.length, 0)
   await service.close()
 })
+
+test('a private gateway must not show the terminal account plan or usage links', async () => {
+  const { accountUsageProvider, accountUsageLinks } = await import('./lib/contract/account-usage.js')
+  const env = { MOTHERSHIP_ACP_CONNECTION: 'gateway-' + '0'.repeat(32) }
+  assert.equal(accountUsageProvider('codex-acp', { command: 'codex-acp', args: [], env, runtime: 'codex' }), undefined)
+  assert.deepEqual(accountUsageLinks('claude-acp', { command: 'claude-agent-acp', args: [], env, runtime: 'claude' }), [])
+})

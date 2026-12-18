@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { constants, createWriteStream } from 'node:fs'
-import { access, chmod, mkdir, mkdtemp, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { access, chmod, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, delimiter, dirname, extname, isAbsolute, join, win32 } from 'node:path'
 import { Readable, Transform } from 'node:stream'
@@ -9,7 +9,7 @@ import { pipeline } from 'node:stream/promises'
 import { setTimeout as delay } from 'node:timers/promises'
 import { getCACertificates } from 'node:tls'
 import { promisify } from 'node:util'
-import type { LoginState, OnboardingAgent, OnboardingProfile } from './contract.ts'
+import type { InstallProgress, LoginState, OnboardingAgent, OnboardingProfile } from './contract.ts'
 
 export class UnsupportedHost extends Error {}
 export class AuthCheckFailed extends Error {}
@@ -97,7 +97,7 @@ async function fetchOk(url: URL, signal: AbortSignal) {
   for (let retry = 0; ; retry++) {
     const response = await fetch(url, { signal, redirect: 'manual' }).catch(() => undefined)
     signal.throwIfAborted()
-    if (response?.ok && response.body) return response.body
+    if (response?.ok && response.body) return response
     await response?.body?.cancel()
     if (retry >= 2 || (response && ![408, 429, 500, 502, 503, 504].includes(response.status)))
       throw new Error('Release download failed')
@@ -122,14 +122,22 @@ export function agyReleaseFormat(target: string, manifest: { url?: string; sha51
   }
 }
 
-async function installAgy(directory: string, target: string, signal: AbortSignal) {
-  const manifest = await new Response(await fetchOk(new URL(`/manifests/${target}.json`, GOOGLE_MANIFEST), signal)).json() as {
+type Report = (progress: InstallProgress) => void
+
+async function installAgy(directory: string, target: string, signal: AbortSignal, report: Report) {
+  const manifest = await (await fetchOk(new URL(`/manifests/${target}.json`, GOOGLE_MANIFEST), signal)).json() as {
     url?: string
     sha512?: string
   }
   const release = agyReleaseFormat(target, manifest)
   const archive = join(directory, release.name)
-  const body = await fetchOk(release.url, signal)
+  const response = await fetchOk(release.url, signal)
+  const body = response.body
+  const total = Number(response.headers.get('content-length'))
+  const size = !response.headers.has('content-encoding') && Number.isSafeInteger(total) &&
+    total > 0 && total <= release.maxBytes ? { total } : {}
+  let last = 0
+  report({ stage: 'download', bytes: 0, ...size })
   let bytes = 0
   const hash = createHash('sha512')
   await pipeline(
@@ -139,6 +147,10 @@ async function installAgy(directory: string, target: string, signal: AbortSignal
       transform(data: Buffer, _encoding, callback) {
         bytes += data.length
         if (bytes > release.maxBytes) return callback(new Error('Release download exceeds size limit'))
+        if (bytes - last >= 256 * 1024) {
+          report({ stage: 'download', bytes, ...size })
+          last = bytes
+        }
         hash.update(data)
         callback(null, data)
       },
@@ -146,6 +158,7 @@ async function installAgy(directory: string, target: string, signal: AbortSignal
     createWriteStream(archive, { flags: 'wx', mode: 0o600 }),
     { signal },
   )
+  report({ stage: 'verify' })
   if (hash.digest('hex') !== release.sha512) throw new Error('Release checksum mismatch')
   if (release.name === 'agy.exe') {
     await run(archive, ['--version'], signal)
@@ -160,7 +173,7 @@ async function installAgy(directory: string, target: string, signal: AbortSignal
 
 const home = homedir()
 const localAppData = process.env.LOCALAPPDATA
-const installRoot = windows
+export const installRoot = windows
   ? join(localAppData && windowsAbsolute(localAppData) ? localAppData : join(home, 'AppData', 'Local'), 'Mothership', 'ACP')
   : join(home, '.local', 'share', 'mothership-acp')
 const hostPathEntries = [process.env.PATH ?? '', join(home, '.local', 'bin')]
@@ -196,16 +209,19 @@ function componentPaths(name: ComponentName) {
   return { entry, bin, destination }
 }
 
-async function existingComponent(name: ComponentName, signal: AbortSignal) {
+async function existingComponent(name: ComponentName, signal: AbortSignal, inspectOnly = false) {
+  // Reading login status never needs to exercise an interactive-login flag.
+  // A slow help command used to show an installed CLI as missing.
+  const supported = (file: string) => inspectOnly || supportsVendorFlags(file, name, signal)
   const { bin, destination } = componentPaths(name)
   const found = await findExecutable(bin, hostPath)
-  if (found && await supportsVendorFlags(found, name, signal)) return found
+  if (found && await supported(found)) return found
   if (windows && name !== 'agy') {
     for (const entry of hostPath.split(delimiter)) {
       if (!windowsAbsolute(entry)) continue
       const prefix = basename(entry).toLowerCase() === '.bin' ? dirname(dirname(entry)) : entry
       const file = await installedComponent(name, prefix)
-      if (file && await supportsVendorFlags(file, name, signal)) return file
+      if (file && await supported(file)) return file
     }
   }
   const installed = await installedComponent(name, destination)
@@ -214,7 +230,7 @@ async function existingComponent(name: ComponentName, signal: AbortSignal) {
     // The pinned codex-acp package already installs its compatible official CLI.
     // Only consider the plugin's own tree, never a workspace node_modules directory.
     const bundled = await installedComponent('codex', componentPaths('codex-acp').destination)
-    if (bundled && await supportsVendorFlags(bundled, 'codex', signal)) return bundled
+    if (bundled && await supported(bundled)) return bundled
   }
 }
 
@@ -233,9 +249,10 @@ async function installNpmPackage(staging: string, name: string, signal: AbortSig
   throw new Error('npm CLI is missing')
 }
 
-async function component(name: ComponentName, target: string, signal: AbortSignal) {
+async function component(name: ComponentName, target: string, signal: AbortSignal, report: Report) {
   const existing = await existingComponent(name, signal)
   if (existing) return existing
+  report({ stage: name.endsWith('-acp') ? 'adapter' : 'cli' })
   const { entry, destination } = componentPaths(name)
   await mkdir(installRoot, { mode: 0o700, recursive: true })
   const staging = await mkdtemp(join(installRoot, '.install-'))
@@ -243,7 +260,7 @@ async function component(name: ComponentName, target: string, signal: AbortSigna
     if (entry) {
       await installNpmPackage(staging, entry.package, signal)
     } else {
-      await installAgy(staging, target, signal)
+      await installAgy(staging, target, signal, report)
     }
     if (!await installedComponent(name, staging)) throw new Error('Installed CLI is missing')
     signal.throwIfAborted()
@@ -273,18 +290,26 @@ async function supportsVendorFlags(file: string, name: string, signal: AbortSign
       windowsHide: true,
     })
     return stdout.includes(check.option)
-  } catch {
+  } catch (error) {
     signal.throwIfAborted()
+    if (error && typeof error === 'object' && 'killed' in error && error.killed) throw new AuthCheckFailed()
     return false
   }
 }
 
+export function cliEnvironment(agent: OnboardingAgent) {
+  const env = vendorEnvironment()
+  const homeKey = agent === 'codex' ? 'CODEX_HOME' : agent === 'claude' ? 'CLAUDE_CONFIG_DIR' : undefined
+  if (homeKey && process.env[homeKey]) env[homeKey] = process.env[homeKey]
+  return env
+}
+
 /** Claude's ACP adapter can create a session before it has an authenticated provider. */
-export async function claudeLoggedIn(cli: string, profile: OnboardingProfile, signal: AbortSignal) {
+export async function claudeLoggedIn(cli: string, profile: OnboardingProfile, signal: AbortSignal, env: NodeJS.ProcessEnv = cliEnvironment('claude')) {
   let output: string
   try {
     const { stdout } = await commandOutput(cli, ['auth', 'status', '--json'], {
-      cwd: homedir(), env: { ...vendorEnvironment(), PATH: profile.path,
+      cwd: homedir(), env: { ...env, PATH: profile.path,
         ...(profile.caFile ? { SSL_CERT_FILE: profile.caFile } : {}) },
       timeout: 10000, maxBuffer: 64 * 1024, signal,
       windowsHide: true,
@@ -313,7 +338,7 @@ async function signedIn(agent: OnboardingAgent, cli: string, profile: Onboarding
   const args = agent === 'codex' ? ['login', 'status'] : ['login', '--status']
   try {
     await commandOutput(cli, args, {
-      cwd: homedir(), env: { ...vendorEnvironment(), PATH: profile.path,
+      cwd: homedir(), env: { ...cliEnvironment(agent), PATH: profile.path,
         ...(profile.caFile ? { SSL_CERT_FILE: profile.caFile } : {}) },
       timeout: 10000, maxBuffer: 64 * 1024, signal,
       windowsHide: true,
@@ -327,16 +352,33 @@ async function signedIn(agent: OnboardingAgent, cli: string, profile: Onboarding
   }
 }
 
+// A configured Codex provider (including CC Switch) can be used without
+// an OpenAI account. Only the top-level provider declaration is a hint.
+// No config values or credentials are sent to the browser.
+async function cliState(agent: OnboardingAgent, cli: string, profile: OnboardingProfile, signal: AbortSignal): Promise<LoginState> {
+  if (agent === 'codex') {
+    const file = join(process.env.CODEX_HOME || join(home, '.codex'), 'config.toml')
+    try {
+      if ((await stat(file)).size < 1024 * 1024) {
+        const top = (await readFile(file, { encoding: 'utf8', signal })).split(/^\s*\[/m)[0] ?? ''
+        const provider = top.match(/^\s*model_provider\s*=\s*["']([\w.-]+)["']\s*(?:#.*)?$/m)?.[1]
+        if (provider && provider !== 'openai') return 'provider'
+      }
+    } catch { signal.throwIfAborted() }
+  }
+  return await signedIn(agent, cli, profile, signal) ? 'signed-in' : 'signed-out'
+}
+
 export async function inspectLogin(agent: OnboardingAgent): Promise<LoginState> {
   try {
     hostTarget()
     const signal = AbortSignal.timeout(12000)
-    const cli = await existingComponent(agent === 'antigravity' ? 'agy' : agent, signal)
+    const cli = await existingComponent(agent === 'antigravity' ? 'agy' : agent, signal, true)
     if (!cli) return 'not-installed'
     const caFile = agent === 'antigravity' ? await certificateFile() : undefined
     const profile = { command: cli, args: [], path: [dirname(cli), hostPath].join(delimiter),
       ...(caFile ? { caFile } : {}) }
-    return await signedIn(agent, cli, profile, signal) ? 'signed-in' : 'signed-out'
+    return await cliState(agent, cli, profile, signal)
   } catch {
     return 'unknown'
   }
@@ -375,7 +417,7 @@ async function resolveCertificateFile() {
   return path
 }
 
-export async function installAgent(agent: OnboardingAgent, signal: AbortSignal): Promise<{
+export async function installAgent(agent: OnboardingAgent, signal: AbortSignal, report: Report = () => {}): Promise<{
   cli: string
   profile: OnboardingProfile
 }> {
@@ -383,17 +425,26 @@ export async function installAgent(agent: OnboardingAgent, signal: AbortSignal):
   // Install the adapter first so its CLI can be reused. Large npm extractions
   // must not overlap on a 1 GiB Mothership workbench.
   const command = await component(agent === 'antigravity' ? 'agy'
-    : agent === 'codex' ? 'codex-acp' : 'claude-agent-acp', target, signal)
-  const cli = agent === 'antigravity' ? command : await component(agent, target, signal)
+    : agent === 'codex' ? 'codex-acp' : 'claude-agent-acp', target, signal, report)
+  const cli = agent === 'antigravity' ? command : await component(agent, target, signal, report)
   const caFile = await certificateFile()
   signal.throwIfAborted()
   const profile: OnboardingProfile = {
     command: windows && extname(command) === '.js' ? process.execPath : command,
     args: agent === 'antigravity' ? ['acp'] : windows && extname(command) === '.js' ? [command] : [],
     path: [...new Set([dirname(cli), dirname(command), hostPath])].join(delimiter),
-    ...(windows && agent === 'codex' ? { codexPath: cli } : {}),
+    ...(agent === 'codex' ? { codexPath: cli } : {}),
+    ...(agent === 'claude' ? { claudePath: cli } : {}),
     ...(caFile === undefined ? {} : { caFile }),
   }
-  profile.loginRequired = !await signedIn(agent, cli, profile, signal)
+  // A status command can be unavailable even when a custom provider works.
+  // Preparation never launches an interactive flow or fails on a login check.
+  try {
+    report({ stage: 'check' })
+    profile.loginState = await cliState(agent, cli, profile, signal)
+  } catch {
+    signal.throwIfAborted()
+    profile.loginState = 'unknown'
+  }
   return { cli, profile }
 }

@@ -63,54 +63,61 @@ try {
   const { sessionId } = await rpc('session/create', { request: { cwd: '/data/workspace', agentPreset: 'standard' } })
   assert.equal((await rpc(remote, { sessionId, agent: 'devin', action: 'prepare' }, true)).ok, false)
   const loginState = () => rpc('dshAcp/agentLoginState', { sessionId, agent })
-  assert.equal(await loginState(), 'not-installed')
-  const { id, phase } = await rpc(remote, { sessionId, agent, action: 'prepare' })
-  assert.equal(phase, 'installing')
-  const command = (action, attemptId = id) => rpc(remote, { sessionId, agent, id: attemptId, action })
-  async function until(wanted, maxMs, attemptId = id) {
-    const deadline = Date.now() + maxMs
-    while (Date.now() < deadline) {
-      const progress = await command('status', attemptId)
-      if (progress?.phase === wanted) return progress
-      if (progress?.phase === 'failed') throw Error(progress.error)
-      await delay(800)
-    }
-    throw Error('Timed out waiting for ' + wanted)
-  }
-  const { profile } = await until('prepared', 180000)
-  assert.equal(await loginState(), 'signed-out')
-  assert.equal(profile.loginRequired, true)
-  await rpc('settings/mutate', {
-    ns: 'mothership-acp-onboarding',
-    ops: [{ op: 'set', path: ['agents', profileId], value: {
-      name: agent, command: profile.command, args: profile.args, runtime: agent, catalogId: profileId,
-      env: { PATH: profile.path, ...(profile.caFile ? { SSL_CERT_FILE: profile.caFile } : {}) },
-    } }],
-  })
-  const health = await rpc('dshAcp/health', { request: { recheck: true, agentId: profileId } })
-  if (agent === 'claude') {
-    assert.equal(profile.loginRequired, true, 'Claude CLI status takes precedence over the ACP handshake')
+  if (process.argv[4] === '--gateway') {
+    const { gatewaySmoke } = await import('./gateway-smoke.mjs')
+    await gatewaySmoke(agent, sessionId, rpc)
   } else {
-    assert.equal(health.providers[0]?.state, 'auth-required', 'Initial real ACP handshake requests authentication')
+    await loginSmoke()
   }
-  await command('login')
-  const challenge = await until('authorize', 25000)
-  const url = new URL(challenge.url)
-  assert(url.protocol === 'https:' && loginHosts[agent].includes(url.hostname))
-  assert(agent === 'codex' ? challenge.deviceCode : challenge.acceptsCode)
-  assert.equal((await command('cancel')).phase, 'cancelled')
-  assert.equal(await loginState(), 'signed-out', 'A saved profile is not a successful sign-in')
-  const beforeRetry = await stat(profile.command)
-  const started = Date.now()
-  const previous = await rpc(remote, { sessionId, agent, action: 'prepare' })
-  const retry = await until('prepared', 25000, previous.id)
-  assert.equal(retry.profile.command, profile.command)
-  const afterRetry = await stat(retry.profile.command)
-  assert.equal(afterRetry.ino, beforeRetry.ino)
-  assert.equal(afterRetry.mtimeMs, beforeRetry.mtimeMs)
-  console.log('Reused original executable in ' + (Date.now() - started) + ' ms')
-  console.log('Native DSH verified installation, ACP auth detection, authorization prompt, cancellation, dependency reuse, and the three-Agent allowlist for ' + agent + '.')
-
+  async function loginSmoke() {
+    assert.equal(await loginState(), 'not-installed')
+    const { id, phase } = await rpc(remote, { sessionId, agent, action: 'prepare' })
+    assert.equal(phase, 'installing')
+    const command = (action, attemptId = id) => rpc(remote, { sessionId, agent, id: attemptId, action })
+    async function until(wanted, maxMs, attemptId = id) {
+      const deadline = Date.now() + maxMs
+      while (Date.now() < deadline) {
+        const progress = await command('status', attemptId)
+        if (progress?.phase === wanted) return progress
+        if (progress?.phase === 'failed') throw Error(progress.error)
+        await delay(800)
+      }
+      throw Error('Timed out waiting for ' + wanted)
+    }
+    const { profile } = await until('prepared', 180000)
+    assert.equal(await loginState(), 'signed-out')
+    assert.equal(profile.loginState, 'signed-out')
+    await rpc('settings/mutate', {
+      ns: 'mothership-acp-onboarding',
+      ops: [{ op: 'set', path: ['agents', profileId], value: {
+        name: agent, command: profile.command, args: profile.args, runtime: agent, catalogId: profileId,
+        env: { PATH: profile.path, ...(profile.caFile ? { SSL_CERT_FILE: profile.caFile } : {}) },
+      } }],
+    })
+    const health = await rpc('dshAcp/health', { request: { recheck: true, agentId: profileId } })
+    if (agent === 'claude') {
+      assert.equal(profile.loginState, 'signed-out', 'Claude CLI status takes precedence over the ACP handshake')
+    } else {
+      assert.equal(health.providers[0]?.state, 'auth-required', 'Initial real ACP handshake requests authentication')
+    }
+    await command('login')
+    const challenge = await until('authorize', 25000)
+    const url = new URL(challenge.url)
+    assert(url.protocol === 'https:' && loginHosts[agent].includes(url.hostname))
+    assert(agent === 'codex' ? challenge.deviceCode : challenge.acceptsCode)
+    assert.equal((await command('cancel')).phase, 'cancelled')
+    assert.equal(await loginState(), 'signed-out', 'A saved profile is not a successful sign-in')
+    const beforeRetry = await stat(profile.command)
+    const started = Date.now()
+    const previous = await rpc(remote, { sessionId, agent, action: 'prepare' })
+    const retry = await until('prepared', 25000, previous.id)
+    assert.equal(retry.profile.command, profile.command)
+    const afterRetry = await stat(retry.profile.command)
+    assert.equal(afterRetry.ino, beforeRetry.ino)
+    assert.equal(afterRetry.mtimeMs, beforeRetry.mtimeMs)
+    console.log('Reused original executable in ' + (Date.now() - started) + ' ms')
+    console.log('Native DSH verified installation, ACP auth detection, authorization prompt, cancellation, dependency reuse, and the three-Agent allowlist for ' + agent + '.')
+  }
 } finally {
   host.kill()
 }

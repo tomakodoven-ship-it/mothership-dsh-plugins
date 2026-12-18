@@ -7,7 +7,7 @@ const source = { provider: 'acp-antigravity-acp', model: 'gemini-4-hydrogen' }
 const target = { provider: 'acp-codex-acp', model: 'gpt-6-luna' }
 const snapshot = value => ({ getSnapshot: () => value })
 
-function fixture({ blank = false, active = true } = {}) {
+function fixture({ blank = false, active = true, grouped = true } = {}) {
   const calls = []
   const routes = {
     providers: [source.provider, target.provider], historicalProviders: [],
@@ -15,13 +15,16 @@ function fixture({ blank = false, active = true } = {}) {
   }
   const state = {
     sessions: {
-      list: snapshot({ byId: { original: { blank } } }),
+      list: snapshot({ byId: { original: { blank, cwd: '/project' } } }),
       binding: () => ({ session: { projections: { faceOf: name =>
         snapshot(name === 'modelSelection' ? { lastUsed: source, next: source } : 'standard') } } }),
       retainInfo: () => snapshot({ retainedBy: { mainView: Number(active) } }),
       create: async params => { calls.push(['create', params]); return params.sessionId },
     },
-    workspaces: { list: snapshot({ items: [{ workspaceId: 'workspace', sessionIds: ['original'] }] }) },
+    workspaces: {
+      list: snapshot({ items: grouped ? [{ workspaceId: 'workspace', sessionIds: ['original'] }] : [] }),
+      create: async input => { calls.push(['register', input]); return { workspaceId: 'attached' } },
+    },
     remoteAccess: { source: () => snapshot(true) },
   }
   const ctx = {
@@ -82,4 +85,18 @@ test('a detached or blank source, stale target, or same Agent cannot trigger a c
   routes.generations = { ...routes.generations, [target.provider]: 'replacement' }
   await coordinator.confirm()
   assert.deepEqual(calls, [])
+})
+
+test('an ungrouped conversation retains its project and target after confirming a blank switch', async () => {
+  const { coordinator, offer, calls } = fixture({ grouped: false })
+  offer()
+  await coordinator.cancel()
+  assert.deepEqual(calls, [])
+  offer()
+  await coordinator.confirm()
+  assert.deepEqual(calls[0], ['register', { path: '/project' }])
+  const child = calls[1][1]
+  assert.equal(child.workspaceId, 'attached')
+  assert.equal(child.cwd, undefined)
+  assert.deepEqual(calls.slice(2), [['select', child.sessionId, target], ['open', child.sessionId]])
 })
